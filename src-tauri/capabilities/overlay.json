@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Least-privilege permissions for Mode B overlay HUD",
+  "windows": ["overlay"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/whisper-server",
+          "sidecar": true,
+          "args": ["--host", "127.0.0.1", "--port", { "validator": "^\\d{2,5}$" }, "-m", { "validator": "^[A-Za-z]:\\\\.+\\.bin$" }]
+        }
+      ]
+    }
+  ]
+}

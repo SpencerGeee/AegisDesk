@@ -1,0 +1,317 @@
+pub mod anthropic;
+pub mod gemini;
+pub mod openai_compat;
+
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthCredential {
+    ApiKey { secret: String },
+    BearerToken { token: String, expires_at_unix: Option<i64> },
+    None, // Local Ollama / vLLM
+}
+
+impl AuthCredential {
+    pub fn secret(&self) -> Option<&str> {
+        match self {
+            AuthCredential::ApiKey { secret } => Some(secret),
+            AuthCredential::BearerToken { token, .. } => Some(token),
+            AuthCredential::None => None,
+        }
+    }
+}
+
+#[async_trait]
+pub trait AuthCredentialProvider: Send + Sync {
+    async fn resolve(&self, provider_id: &str) -> anyhow::Result<AuthCredential>;
+    async fn store_secret(&self, provider_id: &str, secret: &str) -> anyhow::Result<()>;
+    async fn delete_secret(&self, provider_id: &str) -> anyhow::Result<()>;
+}
+
+/// Windows Credential Manager first; `<ID>_API_KEY` env var as a dev/CI fallback (never persisted by us).
+/// OAuthAdapter slot: add a `BearerToken` branch here once a provider offers officially supported third-party OAuth.
+pub struct VaultCredentials;
+
+#[async_trait]
+impl AuthCredentialProvider for VaultCredentials {
+    async fn resolve(&self, provider_id: &str) -> anyhow::Result<AuthCredential> {
+        let id = provider_id.to_string();
+        let secret: Option<Zeroizing<String>> =
+            tokio::task::spawn_blocking(move || crate::win32::cred_vault::read(&id)).await??;
+        if let Some(s) = secret {
+            return Ok(AuthCredential::ApiKey { secret: s.to_string() });
+        }
+        match std::env::var(format!("{}_API_KEY", provider_id.to_uppercase())) {
+            Ok(s) if !s.is_empty() => Ok(AuthCredential::ApiKey { secret: s }),
+            _ => Ok(AuthCredential::None),
+        }
+    }
+    async fn store_secret(&self, provider_id: &str, secret: &str) -> anyhow::Result<()> {
+        let (id, s) = (provider_id.to_string(), Zeroizing::new(secret.to_string()));
+        tokio::task::spawn_blocking(move || crate::win32::cred_vault::write(&id, &s)).await?
+    }
+    async fn delete_secret(&self, provider_id: &str) -> anyhow::Result<()> {
+        let id = provider_id.to_string();
+        tokio::task::spawn_blocking(move || crate::win32::cred_vault::delete(&id)).await?
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    pub cache_control: bool,
+    pub attachments: Vec<MediaAttachment>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>, cache: bool) -> Self {
+        Self { role: "system".into(), content: content.into(), cache_control: cache, attachments: vec![] }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: content.into(), cache_control: false, attachments: vec![] }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub json_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamChunk {
+    pub delta_text: String,
+    pub input_tokens: Option<u32>,
+    pub cached_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub is_final: bool,
+}
+
+pub type TokenStream = Pin<Box<dyn Stream<Item = anyhow::Result<StreamChunk>> + Send>>;
+
+/// HTTP status errors carry the status so the router can decide whether to retry/fail over.
+#[derive(Debug, thiserror::Error)]
+#[error("{provider} HTTP {status}: {body}")]
+pub struct HttpError {
+    pub provider: String,
+    pub status: u16,
+    pub retry_after_ms: Option<u64>,
+    pub body: String,
+}
+
+#[async_trait]
+pub trait LLMProvider: Send + Sync {
+    fn provider_id(&self) -> &'static str;
+    fn supports_vision(&self, model: &str) -> bool;
+    fn supports_prompt_caching(&self, model: &str) -> bool;
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<TokenStream>;
+    /// Object-safe JSON completion; typed wrapper is `complete_typed`.
+    async fn complete_json(&self, req: CompletionRequest) -> anyhow::Result<serde_json::Value> {
+        let mut s = self.stream_completion(req).await?;
+        let mut text = String::new();
+        while let Some(c) = s.next().await {
+            text.push_str(&c?.delta_text);
+        }
+        extract_json(&text)
+    }
+}
+
+/// Pull the first JSON object/array out of model text (handles ```json fences and prose).
+pub fn extract_json(text: &str) -> anyhow::Result<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str(text.trim()) {
+        return Ok(v);
+    }
+    let start = text.find(['{', '[']).ok_or_else(|| anyhow::anyhow!("no JSON in model output"))?;
+    let end = text.rfind(['}', ']']).ok_or_else(|| anyhow::anyhow!("no JSON end in model output"))?;
+    Ok(serde_json::from_str(&text[start..=end])?)
+}
+
+pub async fn read_error(provider: &str, resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status().as_u16();
+    let retry_after_ms = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|s| (s * 1000.0) as u64);
+    let body = resp.text().await.unwrap_or_default();
+    HttpError { provider: provider.into(), status, retry_after_ms, body: body.chars().take(500).collect() }.into()
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenaiCompat,
+    Gemini,
+    Anthropic,
+}
+
+/// One entry of the user-configured fallback chain. `credential_id` names the Credential Manager entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub label: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub credential_id: Option<String>,
+    pub enabled: bool,
+}
+
+pub fn default_providers() -> Vec<ProviderConfig> {
+    let p = |label: &str, kind, base: &str, model: &str, cred: Option<&str>, enabled| ProviderConfig {
+        label: label.into(),
+        kind,
+        base_url: base.into(),
+        model: model.into(),
+        credential_id: cred.map(Into::into),
+        enabled,
+    };
+    vec![
+        p("Gemini", ProviderKind::Gemini, "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", Some("gemini"), true),
+        p("Anthropic", ProviderKind::Anthropic, "https://api.anthropic.com/v1", "claude-haiku-5-5", Some("anthropic"), true),
+        p("OpenAI", ProviderKind::OpenaiCompat, "https://api.openai.com/v1", "gpt-4o-mini", Some("openai"), true),
+        p("OpenRouter", ProviderKind::OpenaiCompat, "https://openrouter.ai/api/v1", "openai/gpt-4o-mini", Some("openrouter"), true),
+        p("Ollama (local)", ProviderKind::OpenaiCompat, "http://127.0.0.1:11434/v1", "llama3.1:8b", None, true),
+    ]
+}
+
+async fn build_provider(cfg: &ProviderConfig, auth: &dyn AuthCredentialProvider) -> anyhow::Result<Arc<dyn LLMProvider>> {
+    let cred = match &cfg.credential_id {
+        Some(id) => auth.resolve(id).await?,
+        None => AuthCredential::None,
+    };
+    if cfg.credential_id.is_some() && cred.secret().is_none() {
+        anyhow::bail!("{}: no API key in Credential Manager", cfg.label);
+    }
+    let key = cred.secret().map(|s| Zeroizing::new(s.to_string()));
+    Ok(match cfg.kind {
+        ProviderKind::OpenaiCompat => Arc::new(openai_compat::OpenAiCompat::new(&cfg.base_url, key)),
+        ProviderKind::Gemini => Arc::new(gemini::Gemini::new(&cfg.base_url, key.unwrap_or_default())),
+        ProviderKind::Anthropic => Arc::new(anthropic::Anthropic::new(&cfg.base_url, key.unwrap_or_default())),
+    })
+}
+
+fn retryable(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<HttpError>() {
+        Some(h) => matches!(h.status, 408 | 429 | 500 | 502 | 503 | 504 | 529),
+        None => e.downcast_ref::<reqwest::Error>().is_some(),
+    }
+}
+
+pub struct RoutedStream {
+    pub provider_label: String,
+    pub model: String,
+    pub stream: TokenStream,
+}
+
+/// Cascade through the fallback chain: per provider, retry 429/5xx/network with 200ms → 600ms backoff (or Retry-After),
+/// then move to the next enabled provider. Failover happens before the first token only.
+pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, mut req: CompletionRequest, need_vision: bool) -> anyhow::Result<RoutedStream> {
+    let mut errors = vec![];
+    for cfg in chain.iter().filter(|c| c.enabled) {
+        let provider = match build_provider(cfg, auth).await {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
+        if need_vision && !provider.supports_vision(&cfg.model) {
+            errors.push(format!("{}: model lacks vision", cfg.label));
+            continue;
+        }
+        req.model = cfg.model.clone();
+        for (attempt, backoff) in [200u64, 600, 0].iter().enumerate() {
+            match provider.stream_completion(req.clone()).await {
+                Ok(stream) => return Ok(RoutedStream { provider_label: cfg.label.clone(), model: cfg.model.clone(), stream }),
+                Err(e) => {
+                    let retry = retryable(&e) && attempt < 2;
+                    let wait = e.downcast_ref::<HttpError>().and_then(|h| h.retry_after_ms).unwrap_or(*backoff).min(5_000);
+                    errors.push(format!("{}: {e}", cfg.label));
+                    if !retry {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+            }
+        }
+    }
+    anyhow::bail!("all LLM providers failed: {}", errors.join(" | "))
+}
+
+pub async fn route_json(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, req: CompletionRequest) -> anyhow::Result<serde_json::Value> {
+    let mut routed = route_stream(chain, auth, req, false).await?;
+    let mut text = String::new();
+    while let Some(c) = routed.stream.next().await {
+        text.push_str(&c?.delta_text);
+    }
+    extract_json(&text)
+}
+
+pub async fn complete_typed<T: for<'de> Deserialize<'de>>(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, req: CompletionRequest) -> anyhow::Result<T> {
+    Ok(serde_json::from_value(route_json(chain, auth, req).await?)?)
+}
+
+/// Rough USD per 1M tokens (input, cached input, output). ponytail: static table; move to settings if prices churn.
+pub fn estimate_cost(model: &str, input: u32, cached: u32, output: u32) -> f64 {
+    let m = model.to_lowercase();
+    let (i, c, o) = if m.contains("flash") {
+        (0.30, 0.075, 2.50)
+    } else if m.contains("gemini") {
+        (1.25, 0.31, 10.0)
+    } else if m.contains("haiku") {
+        (1.0, 0.10, 5.0)
+    } else if m.contains("claude") {
+        (3.0, 0.30, 15.0)
+    } else if m.contains("mini") {
+        (0.15, 0.075, 0.60)
+    } else if m.contains("gpt") {
+        (2.5, 1.25, 10.0)
+    } else {
+        (0.0, 0.0, 0.0) // local
+    };
+    let uncached = input.saturating_sub(cached) as f64;
+    (uncached * i + cached as f64 * c + output as f64 * o) / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_fenced_json() {
+        let v = extract_json("Here:\n```json\n{\"a\": [1,2]}\n```").unwrap();
+        assert_eq!(v["a"][1], 2);
+    }
+
+    #[test]
+    fn cost_counts_cached_tokens_cheaper() {
+        assert!(estimate_cost("gemini-2.5-flash", 10_000, 8_000, 100) < estimate_cost("gemini-2.5-flash", 10_000, 0, 100));
+    }
+}

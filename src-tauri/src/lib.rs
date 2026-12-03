@@ -1,0 +1,536 @@
+//! Command registry, tray and window orchestration.
+pub mod db;
+pub mod llm;
+pub mod session;
+pub mod state;
+pub mod stt;
+pub mod telemetry;
+pub mod win32;
+pub mod workspace;
+
+use db::hybrid_rag::{SearchHit, SearchMode};
+use db::project_repo::{self as repo, Artifact, ProjectSummary, RubricCriterion};
+use serde::{Deserialize, Serialize};
+use state::{AppSettings, AppState, Mode};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, State};
+use workspace::{engine, git_reader, patch_exporter};
+
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+trait IntoCmd<T> {
+    fn cmd(self) -> CmdResult<T>;
+}
+impl<T> IntoCmd<T> for anyhow::Result<T> {
+    fn cmd(self) -> CmdResult<T> {
+        self.map_err(|e| format!("{e:#}"))
+    }
+}
+
+// ───────────────────────────── Mode A ─────────────────────────────
+
+#[tauri::command]
+async fn project_list(state: State<'_, AppState>) -> CmdResult<Vec<ProjectSummary>> {
+    state.set_mode(Mode::ModeA);
+    state.db.call(|c| repo::list(c)).await.cmd()
+}
+
+#[derive(Serialize)]
+struct CreateResult {
+    project: ProjectSummary,
+    stats: engine::IndexStats,
+}
+
+#[tauri::command]
+async fn project_create_and_index(app: AppHandle, state: State<'_, AppState>, name: String, repo_path: Option<String>, rubric_paths: Vec<String>) -> CmdResult<CreateResult> {
+    if let Some(p) = &repo_path {
+        if !PathBuf::from(p).is_dir() {
+            return Err(format!("repository path not found: {p}"));
+        }
+    }
+    let rp = repo_path.clone();
+    let pid = state.db.call(move |c| repo::create_project(c, &name, rp.as_deref())).await.cmd()?;
+    let stats = engine::index_project(&app, &pid, &rubric_paths).await.cmd()?;
+    let project = state.db.call(move |c| repo::summary(c, &pid)).await.cmd()?;
+    Ok(CreateResult { project, stats })
+}
+
+#[tauri::command]
+async fn project_reindex(app: AppHandle, project_id: String, rubric_paths: Option<Vec<String>>) -> CmdResult<engine::IndexStats> {
+    engine::index_project(&app, &project_id, &rubric_paths.unwrap_or_default()).await.cmd()
+}
+
+#[derive(Serialize)]
+struct ProjectDetail {
+    project: ProjectSummary,
+    criteria: Vec<RubricCriterion>,
+    artifacts: Vec<Artifact>,
+}
+
+#[tauri::command]
+async fn project_get(state: State<'_, AppState>, project_id: String) -> CmdResult<ProjectDetail> {
+    state
+        .db
+        .call(move |c| Ok(ProjectDetail { project: repo::summary(c, &project_id)?, criteria: repo::criteria(c, &project_id)?, artifacts: repo::artifacts(c, &project_id)? }))
+        .await
+        .cmd()
+}
+
+#[tauri::command]
+async fn project_delete(state: State<'_, AppState>, project_id: String) -> CmdResult<()> {
+    state.db.call(move |c| repo::delete_project(c, &project_id)).await.cmd()
+}
+
+#[tauri::command]
+async fn rag_search(state: State<'_, AppState>, project_id: String, query: String, top_k: Option<usize>, mode: Option<SearchMode>) -> CmdResult<Vec<SearchHit>> {
+    let mode = mode.unwrap_or(SearchMode::Hybrid);
+    if mode == SearchMode::Hybrid {
+        return engine::retrieve(&state, &project_id, &query, top_k.unwrap_or(10)).await.map(|r| r.0).cmd();
+    }
+    let e = state.embedder.clone();
+    let q = query.clone();
+    let emb = tokio::task::spawn_blocking(move || e.embed_one(&q)).await.map_err(err)?.ok();
+    state.db.call(move |c| db::hybrid_rag::search(c, &project_id, &query, emb.as_deref(), mode, top_k.unwrap_or(10))).await.cmd()
+}
+
+#[tauri::command]
+async fn rubric_update_status(state: State<'_, AppState>, criterion_id: String, status: String, notes: Option<String>) -> CmdResult<()> {
+    if !matches!(status.as_str(), "unmet" | "partial" | "met") {
+        return Err("status must be unmet|partial|met".into());
+    }
+    state.db.call(move |c| repo::update_criterion_status(c, &criterion_id, &status, notes.as_deref())).await.cmd()
+}
+
+async fn repo_root(state: &AppState, project_id: &str) -> CmdResult<PathBuf> {
+    let pid = project_id.to_string();
+    let s = state.db.call(move |c| repo::summary(c, &pid)).await.cmd()?;
+    s.repo_path.map(PathBuf::from).ok_or_else(|| "project has no repository".into())
+}
+
+#[tauri::command]
+async fn workspace_get_diff(state: State<'_, AppState>, project_id: String, diff_mode: git_reader::DiffMode, base_ref: Option<String>) -> CmdResult<String> {
+    let root = repo_root(&state, &project_id).await?;
+    tokio::task::spawn_blocking(move || git_reader::diff(&git_reader::open(&root)?, diff_mode, base_ref.as_deref())).await.map_err(err)?.cmd()
+}
+
+#[tauri::command]
+async fn workspace_generate_plan(app: AppHandle, state: State<'_, AppState>, project_id: String, focus_rubric_ids: Vec<String>) -> CmdResult<String> {
+    let req = engine::plan_request(&state, &project_id, &focus_rubric_ids).await.cmd()?;
+    Ok(state::spawn_llm_stream(&app, req, false, move |app, res| {
+        if let Ok(o) = res {
+            let meta = serde_json::json!({"rubric_ids": focus_rubric_ids, "provider": o.provider, "usage": o.usage});
+            let _ = app.state::<AppState>().db.blocking(|c| repo::insert_artifact(c, &project_id, "plan", "Rubric-Mapped Implementation Plan", &o.text, Some(&meta)));
+            let _ = app.emit("artifacts:changed", &project_id);
+        }
+    }))
+}
+
+#[tauri::command]
+async fn workspace_audit_diff(app: AppHandle, project_id: String, diff_mode: git_reader::DiffMode, base_ref: Option<String>) -> CmdResult<engine::AuditReport> {
+    let r = engine::audit_diff(&app, &project_id, diff_mode, base_ref).await.cmd()?;
+    let _ = app.emit("artifacts:changed", &project_id);
+    Ok(r)
+}
+
+#[derive(Serialize)]
+struct ExportResult {
+    saved_path: String,
+    git_apply_valid: bool,
+    validation: patch_exporter::ValidationReport,
+    git_output: String,
+}
+
+#[tauri::command]
+async fn workspace_export_patch(state: State<'_, AppState>, project_id: String, artifact_id: String, patch_override: Option<String>) -> CmdResult<ExportResult> {
+    let root = repo_root(&state, &project_id).await?;
+    let art = state.db.call(move |c| repo::artifact(c, &artifact_id)).await.cmd()?;
+    let text = patch_override.unwrap_or(art.content);
+    tokio::task::spawn_blocking(move || -> anyhow::Result<ExportResult> {
+        let v = patch_exporter::repair_and_validate(&root, &text);
+        let path = patch_exporter::save(&art.title, &v.normalized_patch)?;
+        let (ok, out) = patch_exporter::git_apply_check(&root, &path);
+        Ok(ExportResult { saved_path: path.to_string_lossy().into(), git_apply_valid: ok && v.valid, validation: v, git_output: out })
+    })
+    .await
+    .map_err(err)?
+    .cmd()
+}
+
+#[derive(Serialize)]
+struct FilePreview {
+    path: String,
+    before: String,
+    after: Option<String>,
+    error: Option<String>,
+}
+
+/// Side-by-side preview: apply the normalized patch in memory against read-only disk state.
+#[tauri::command]
+async fn workspace_preview_patch(state: State<'_, AppState>, project_id: String, patch: String) -> CmdResult<Vec<FilePreview>> {
+    let root = repo_root(&state, &project_id).await?;
+    tokio::task::spawn_blocking(move || {
+        let v = patch_exporter::repair_and_validate(&root, &patch);
+        patch_exporter::parse(&v.normalized_patch)
+            .iter()
+            .map(|f| {
+                let before = if f.old_path == "/dev/null" { String::new() } else { git_reader::read_text(&root.join(&f.old_path)).unwrap_or_default() };
+                let (after, error) = match patch_exporter::apply_in_memory(&before, f) {
+                    Ok(a) => (Some(a), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                FilePreview { path: f.new_path.clone(), before, after, error }
+            })
+            .collect()
+    })
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn workspace_review_or_email(app: AppHandle, state: State<'_, AppState>, project_id: String, kind: String, input_diff: String, tone: Option<String>) -> CmdResult<String> {
+    if !matches!(kind.as_str(), "pr_review" | "client_email") {
+        return Err("kind must be pr_review|client_email".into());
+    }
+    let req = engine::review_or_email_request(&state, &project_id, &kind, &input_diff, tone.as_deref()).await.cmd()?;
+    Ok(state::spawn_llm_stream(&app, req, false, move |app, res| {
+        if let Ok(o) = res {
+            let title = if kind == "pr_review" { "PR Review".to_string() } else { format!("Client Email ({})", tone.unwrap_or_default()) };
+            let _ = app.state::<AppState>().db.blocking(|c| repo::insert_artifact(c, &project_id, &kind, &title, &o.text, Some(&serde_json::json!({"provider": o.provider, "usage": o.usage}))));
+            let _ = app.emit("artifacts:changed", &project_id);
+        }
+    }))
+}
+
+#[tauri::command]
+fn stream_cancel(app: AppHandle, handle_id: Option<String>) -> usize {
+    state::cancel_stream(&app, handle_id.as_deref())
+}
+
+// ───────────────────────────── Bridge / Mode B ─────────────────────────────
+
+#[tauri::command]
+async fn mode_launch_overlay(app: AppHandle, project_id: Option<String>, stt_preference: Option<stt::SttPreference>) -> CmdResult<session::LiveSession> {
+    session::launch(&app, project_id, stt_preference.unwrap_or(stt::SttPreference::Auto)).await.cmd()
+}
+
+#[tauri::command]
+async fn mode_close_overlay(app: AppHandle) -> CmdResult<Option<String>> {
+    session::close(&app).await.cmd()
+}
+
+#[tauri::command]
+async fn overlay_set_stealth_opts(app: AppHandle, click_through: Option<bool>, opacity: Option<f32>, panic_hide: Option<bool>) -> CmdResult<win32::stealth::StealthStatus> {
+    session::set_stealth_opts(&app, click_through, opacity, panic_hide).await.cmd()
+}
+
+#[derive(Serialize)]
+struct OverlayStatus {
+    stealth: win32::stealth::StealthStatus,
+    live: session::LiveStatus,
+}
+
+#[tauri::command]
+async fn overlay_get_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<OverlayStatus> {
+    Ok(OverlayStatus { stealth: state.stealth.lock().map(|s| s.clone()).unwrap_or_default(), live: session::status(&app).await })
+}
+
+#[tauri::command]
+async fn overlay_trigger_answer(app: AppHandle, trigger: String, prompt_override: Option<String>) -> CmdResult<String> {
+    let t = match trigger.as_str() {
+        "manual_audio" => "manual_hotkey",
+        "vision_shot" => "vision_shot",
+        "ocr_only" => "ocr_only",
+        _ => return Err("trigger must be manual_audio|vision_shot|ocr_only".into()),
+    };
+    session::answer(&app, t, prompt_override, None, None, None).await.cmd()
+}
+
+#[tauri::command]
+async fn overlay_set_auto_answer(app: AppHandle, on: bool) -> CmdResult<()> {
+    session::set_auto_answer(&app, on).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn overlay_force_ocr(app: AppHandle) -> CmdResult<()> {
+    session::force_ocr(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn session_export_transcript(state: State<'_, AppState>, session_id: String, format: String) -> CmdResult<String> {
+    session::export_session(&state, &session_id, &format).await.map(|p| p.to_string_lossy().to_string()).cmd()
+}
+
+#[tauri::command]
+async fn session_list(state: State<'_, AppState>) -> CmdResult<Vec<serde_json::Value>> {
+    state
+        .db
+        .call(|c| {
+            Ok(c.prepare("SELECT id,project_id,mode,stt_backend,llm_model,started_at,ended_at FROM live_sessions ORDER BY started_at DESC LIMIT 100")?
+                .query_map([], |r| {
+                    Ok(serde_json::json!({"id": r.get::<_, String>(0)?, "project_id": r.get::<_, Option<String>>(1)?, "mode": r.get::<_, String>(2)?,
+                        "stt_backend": r.get::<_, String>(3)?, "llm_model": r.get::<_, String>(4)?, "started_at": r.get::<_, i64>(5)?, "ended_at": r.get::<_, Option<i64>>(6)?}))
+                })?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+        .cmd()
+}
+
+// ───────────────────────────── Auth / settings ─────────────────────────────
+
+pub const CREDENTIAL_IDS: &[&str] = &["gemini", "anthropic", "openai", "openrouter", "deepgram", "groq"];
+
+#[tauri::command]
+async fn vault_save_api_key(state: State<'_, AppState>, provider_id: String, secret: String) -> CmdResult<serde_json::Value> {
+    use llm::AuthCredentialProvider;
+    if !CREDENTIAL_IDS.contains(&provider_id.as_str()) {
+        return Err(format!("unknown provider id {provider_id}"));
+    }
+    let secret = zeroize::Zeroizing::new(secret);
+    state.auth.store_secret(&provider_id, secret.trim()).await.cmd()?;
+    Ok(serde_json::json!({"stored": true}))
+}
+
+#[tauri::command]
+async fn vault_delete_key(state: State<'_, AppState>, provider_id: String) -> CmdResult<()> {
+    use llm::AuthCredentialProvider;
+    state.auth.delete_secret(&provider_id).await.cmd()
+}
+
+/// Which credentials exist (never returns the secrets).
+#[tauri::command]
+async fn vault_status() -> CmdResult<HashMap<String, bool>> {
+    tokio::task::spawn_blocking(|| CREDENTIAL_IDS.iter().map(|id| (id.to_string(), matches!(win32::cred_vault::read(id), Ok(Some(_))))).collect())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn settings_get(state: State<'_, AppState>) -> CmdResult<AppSettings> {
+    Ok(state.settings().await)
+}
+
+#[tauri::command]
+async fn settings_save(state: State<'_, AppState>, settings: AppSettings) -> CmdResult<()> {
+    state.db.call(move |c| repo::set_setting(c, "app", &settings)).await.cmd()
+}
+
+#[tauri::command]
+async fn provider_test(state: State<'_, AppState>, label: String) -> CmdResult<String> {
+    let s = state.settings().await;
+    let mut cfg = s.providers.into_iter().find(|p| p.label == label).ok_or("provider not found")?;
+    cfg.enabled = true;
+    let t = std::time::Instant::now();
+    let req = llm::CompletionRequest { model: String::new(), messages: vec![llm::ChatMessage::user("Reply with exactly: OK")], temperature: 0.0, max_tokens: 16, json_schema: None };
+    let mut routed = llm::route_stream(&[cfg], state.auth.as_ref(), req, false).await.cmd()?;
+    let mut text = String::new();
+    let mut ttft = None;
+    use futures::StreamExt;
+    while let Some(c) = routed.stream.next().await {
+        let c = c.map_err(err)?;
+        if ttft.is_none() && !c.delta_text.is_empty() {
+            ttft = Some(t.elapsed().as_millis());
+        }
+        text.push_str(&c.delta_text);
+    }
+    Ok(format!("{} → \"{}\" (TTFT {} ms)", routed.model, text.trim(), ttft.unwrap_or(0)))
+}
+
+#[derive(Serialize)]
+struct AppInfo {
+    mode: Mode,
+    data_dir: String,
+    patches_dir: String,
+    silero_vad: bool,
+    whisper_model: bool,
+    whisper_sidecar: bool,
+}
+
+#[tauri::command]
+async fn app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
+    let s = state.settings().await;
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+    Ok(AppInfo {
+        mode: state.mode(),
+        data_dir: state::app_data_dir().to_string_lossy().into(),
+        patches_dir: patch_exporter::patches_dir().to_string_lossy().into(),
+        silero_vad: state.models_dir.join("silero_vad.onnx").exists(),
+        whisper_model: state.models_dir.join(&s.whisper_model).exists(),
+        whisper_sidecar: exe_dir.join("whisper-server.exe").exists(),
+    })
+}
+
+// ───────────────────────────── Telemetry / Eval ─────────────────────────────
+
+#[derive(Serialize)]
+struct TelemetryView {
+    events: Vec<telemetry::collector::TelemetryEvent>,
+    summary: telemetry::collector::TelemetrySummary,
+}
+
+#[tauri::command]
+async fn telemetry_recent(state: State<'_, AppState>, session_id: Option<String>, limit: Option<i64>) -> CmdResult<TelemetryView> {
+    state
+        .db
+        .call(move |c| {
+            let events = telemetry::collector::list(c, session_id.as_deref(), limit.unwrap_or(500))?;
+            Ok(TelemetryView { summary: telemetry::collector::summarize(&events), events })
+        })
+        .await
+        .cmd()
+}
+
+#[tauri::command]
+async fn telemetry_export_benchmark(state: State<'_, AppState>, session_id: Option<String>, format: String) -> CmdResult<String> {
+    state
+        .db
+        .call(move |c| {
+            let events = telemetry::collector::list(c, session_id.as_deref(), 1_000_000)?;
+            Ok(telemetry::collector::export(&events, &format)?.to_string_lossy().to_string())
+        })
+        .await
+        .cmd()
+}
+
+const DEFAULT_GOLD: &str = include_str!("../../bench/gold_queries.json");
+
+#[derive(Deserialize)]
+struct GoldFile {
+    queries: Vec<telemetry::benchmark_runner::GoldQuery>,
+}
+
+#[tauri::command]
+async fn bench_run_rag(state: State<'_, AppState>, project_id: String, dataset_path: Option<String>) -> CmdResult<telemetry::benchmark_runner::RagEvalReport> {
+    let raw = match dataset_path {
+        Some(p) => std::fs::read_to_string(p).map_err(err)?,
+        None => DEFAULT_GOLD.to_string(),
+    };
+    let gold: GoldFile = serde_json::from_str(&raw).map_err(err)?;
+    let (db, emb) = (state.db.clone(), state.embedder.clone());
+    tokio::task::spawn_blocking(move || db.blocking(|c| telemetry::benchmark_runner::eval_rag(c, &emb, &project_id, &gold.queries)))
+        .await
+        .map_err(err)?
+        .cmd()
+}
+
+// ───────────────────────────── App ─────────────────────────────
+
+fn show_workspace(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("workspace") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            app.manage(AppState::new()?);
+            let open = MenuItem::with_id(app, "open", "Open Workspace", true, None::<&str>)?;
+            let overlay = MenuItem::with_id(app, "overlay", "Launch Live Overlay (standalone)", true, None::<&str>)?;
+            let close = MenuItem::with_id(app, "close_overlay", "Close Overlay", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit AegisDesk", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &overlay, &close, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main").tooltip("AegisDesk").menu(&menu).on_menu_event(|app, ev| {
+                let app = app.clone();
+                match ev.id().as_ref() {
+                    "open" => show_workspace(&app),
+                    "overlay" => {
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(e) = session::launch(&app, None, stt::SttPreference::Auto).await {
+                                let _ = app.emit("app:error", e.to_string());
+                            }
+                        });
+                    }
+                    "close_overlay" => {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = session::close(&app).await;
+                        });
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                }
+            });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            // CLI: `aegisdesk --mode overlay` → Mode B standalone without the workspace.
+            let args: Vec<String> = std::env::args().collect();
+            if args.windows(2).any(|w| w[0] == "--mode" && w[1] == "overlay") || args.iter().any(|a| a == "--mode=overlay") {
+                if let Some(w) = app.get_webview_window("workspace") {
+                    let _ = w.hide();
+                }
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = session::launch(&handle, None, stt::SttPreference::Auto).await {
+                        tracing::error!("overlay launch failed: {e:#}");
+                    }
+                });
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the workspace hides it to the tray (IdleTray); quit lives in the tray menu.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "workspace" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    window.state::<AppState>().set_mode(Mode::IdleTray);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            project_list,
+            project_create_and_index,
+            project_reindex,
+            project_get,
+            project_delete,
+            rag_search,
+            rubric_update_status,
+            workspace_get_diff,
+            workspace_generate_plan,
+            workspace_audit_diff,
+            workspace_export_patch,
+            workspace_preview_patch,
+            workspace_review_or_email,
+            stream_cancel,
+            mode_launch_overlay,
+            mode_close_overlay,
+            overlay_set_stealth_opts,
+            overlay_get_status,
+            overlay_trigger_answer,
+            overlay_set_auto_answer,
+            overlay_force_ocr,
+            session_export_transcript,
+            session_list,
+            vault_save_api_key,
+            vault_delete_key,
+            vault_status,
+            settings_get,
+            settings_save,
+            provider_test,
+            app_info,
+            telemetry_recent,
+            telemetry_export_benchmark,
+            bench_run_rag,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AegisDesk");
+}

@@ -1,0 +1,93 @@
+[package]
+name = "aegisdesk"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "aegisdesk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["sidecar-whisper"]
+sidecar-whisper = []
+native-whisper = ["dep:whisper-rs"] # Optional: requires LLVM/CMake on host
+bench-harness = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-dialog = "2"
+
+# Async & Networking
+tokio = { version = "1.43", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls", "http2"] }
+futures = "0.3"
+async-trait = "0.1"
+eventsource-stream = "0.2"
+
+# Serialization, Errors & Security
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7"] }
+sha2 = "0.10"
+base64 = "0.22"
+zeroize = { version = "1.8", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Database, Vector Search & Local Embeddings
+rusqlite = { version = "0.32", features = ["bundled"] }
+sqlite-vec = "0.1"
+fastembed = "4"
+
+# Mode A
+git2 = "0.20"
+ignore = "0.4"
+tree-sitter = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+lopdf = "0.34"
+
+# Mode B
+ringbuf = "0.4"
+hound = "3.5"
+ort = { version = "=2.0.0-rc.9", default-features = false, features = ["download-binaries"] }
+ort-sys = { version = "=2.0.0-rc.9", default-features = false } # pin: rc.9 ort needs matching sys crate
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+whisper-rs = { version = "0.13", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Globalization",
+] }
+
+[profile.dev.package."*"]
+opt-level = 2

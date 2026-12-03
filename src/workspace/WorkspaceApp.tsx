@@ -1,0 +1,172 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { Activity, AlertTriangle, ClipboardList, FolderGit2, KeyRound, MessagesSquare, Radio, ShieldCheck, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { api, errText, useEvent } from "../shared/ipc";
+import { useWorkspace } from "../shared/stores/workspace";
+import ArchitecturePlanner from "./components/ArchitecturePlanner";
+import HardeningDiffAuditor from "./components/HardeningDiffAuditor";
+import ProviderSettingsVault from "./components/ProviderSettingsVault";
+import RepoRubricIngest from "./components/RepoRubricIngest";
+import ReviewAndCommsStudio from "./components/ReviewAndCommsStudio";
+import TelemetryBenchmarkPanel from "./components/TelemetryBenchmarkPanel";
+import { Button, spring } from "./components/ui";
+
+const TABS = [
+  { id: "ingest", label: "Repo & Rubric", icon: FolderGit2, el: RepoRubricIngest },
+  { id: "plan", label: "Planner", icon: ClipboardList, el: ArchitecturePlanner },
+  { id: "audit", label: "Hardening & Patches", icon: ShieldCheck, el: HardeningDiffAuditor },
+  { id: "comms", label: "Review & Comms", icon: MessagesSquare, el: ReviewAndCommsStudio },
+  { id: "telemetry", label: "Telemetry & Bench", icon: Activity, el: TelemetryBenchmarkPanel },
+  { id: "settings", label: "Providers & Vault", icon: KeyRound, el: ProviderSettingsVault },
+] as const;
+
+export default function WorkspaceApp() {
+  const { projects, selectedId, select, loadProjects, refreshDetail, setProgress, error, setError, detail } = useWorkspace();
+  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("ingest");
+  const [launching, setLaunching] = useState(false);
+
+  useEffect(() => {
+    void loadProjects();
+  }, [loadProjects]);
+  useEvent("index:progress", setProgress);
+  useEvent("artifacts:changed", (pid) => pid === selectedId && void refreshDetail());
+  useEvent("app:error", setError);
+
+  const launch = async (projectId: string | null) => {
+    setLaunching(true);
+    try {
+      await api.launchOverlay(projectId);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setLaunching(false);
+    }
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l" && selectedId) {
+        e.preventDefault();
+        void launch(selectedId);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedId]);
+
+  const Active = TABS.find((t) => t.id === tab)?.el ?? RepoRubricIngest;
+  const current = TABS.find((t) => t.id === tab);
+  return (
+    <div className="flex h-full bg-obsidian text-zinc-100">
+      <aside className="flex w-[264px] shrink-0 flex-col border-r border-hairline bg-panel/70">
+        <div className="flex items-center gap-3 px-4 pb-5 pt-5">
+          <span className="grid size-8 place-items-center rounded-[10px] border border-cyan/25 bg-cyan/[0.08] text-cyan shadow-[inset_0_1px_0_rgb(255_255_255/0.08)]">
+            <ShieldCheck size={17} />
+          </span>
+          <div className="leading-tight">
+            <div className="text-[14px] font-semibold tracking-[-0.01em] text-white">AegisDesk</div>
+            <div className="text-[11.5px] text-mute">Preparation workspace</div>
+          </div>
+        </div>
+        <nav className="flex flex-col gap-0.5 px-2.5" aria-label="Workspace sections">
+          {TABS.map((t) => {
+            const on = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                aria-current={on ? "page" : undefined}
+                className={`relative flex h-9 items-center gap-2.5 rounded-[10px] px-3 text-left text-[13px] transition-colors duration-150 ${on ? "text-white" : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"}`}
+              >
+                {on && <motion.span layoutId="nav-active" transition={spring} className="absolute inset-0 rounded-[10px] border border-hairline bg-white/[0.06] shadow-[inset_0_1px_0_rgb(255_255_255/0.05)]" />}
+                <t.icon size={16} className={`relative ${on ? "text-cyan" : ""}`} />
+                <span className="relative">{t.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+        <div className="mt-6 flex items-center justify-between px-5 pb-2 text-[12px] font-medium text-zinc-400">
+          <span>Projects</span>
+          <span className="tnum text-mute">{projects.length}</span>
+        </div>
+        <div className="flex-1 overflow-auto scroll-thin px-2.5 pb-2">
+          {projects.length === 0 && (
+            <p className="px-3 py-2 text-[12px] leading-relaxed text-mute">
+              None yet. Point <span className="text-zinc-300">Repo & Rubric</span> at a local repository to create one.
+            </p>
+          )}
+          {projects.map((p) => {
+            const on = selectedId === p.id;
+            return (
+              <button
+                key={p.id}
+                onClick={() => void select(p.id)}
+                className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-colors duration-150 ${on ? "bg-white/[0.06]" : "hover:bg-white/[0.035]"}`}
+              >
+                <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-cyan shadow-[0_0_8px_rgb(34_211_238/0.8)]" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
+                <span className="min-w-0">
+                  <span className={`block truncate text-[13px] ${on ? "text-white" : "text-zinc-300"}`}>{p.name}</span>
+                  <span className="tnum block text-[11.5px] text-mute">
+                    {p.chunk_count.toLocaleString()} chunks · {p.criteria_count} criteria
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex flex-col gap-2 border-t border-hairline p-3">
+          <Button variant="primary" className="h-9 w-full !justify-start" disabled={!selectedId || launching} onClick={() => launch(selectedId)} title={selectedId ? undefined : "Select a project first"}>
+            <Radio size={15} /> {launching ? "Launching…" : "Launch walkthrough"}
+            <kbd className="ml-auto rounded-[5px] bg-obsidian/15 px-1.5 py-0.5 text-obsidian/70">Ctrl⇧L</kbd>
+          </Button>
+          <Button variant="subtle" className="w-full" disabled={launching} onClick={() => launch(null)}>
+            Open overlay without a project
+          </Button>
+        </div>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-hairline px-8">
+          {current && <current.icon size={16} className="text-mute" />}
+          <h1 className="text-[14px] font-semibold text-white">{current?.label}</h1>
+          {detail && (
+            <>
+              <span className="text-zinc-700">/</span>
+              <span className="truncate text-[13px] text-zinc-400">{detail.project.name}</span>
+            </>
+          )}
+        </header>
+        <AnimatePresence>
+          {error && (
+            <motion.div
+              initial={{ opacity: 0, y: -6, filter: "blur(4px)" }}
+              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              role="alert"
+              className="mx-8 mt-4 flex items-start gap-3 rounded-[12px] border border-crimson/30 bg-crimson/[0.07] px-4 py-3 text-[12.5px] text-[#fca5a5]"
+            >
+              <AlertTriangle size={15} className="mt-0.5 text-crimson" />
+              <span className="flex-1 whitespace-pre-wrap leading-relaxed">{error}</span>
+              <button onClick={() => setError(null)} aria-label="Dismiss error" className="rounded-md p-0.5 text-[#fca5a5]/70 hover:text-white">
+                <X size={15} />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+        <div className="flex-1 overflow-auto scroll-thin px-8 py-6">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={tab}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="mx-auto max-w-[1440px]"
+            >
+              <Active />
+            </motion.div>
+          </AnimatePresence>
+        </div>
+      </main>
+    </div>
+  );
+}

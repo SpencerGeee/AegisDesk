@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workspace",
+  "description": "Least-privilege permissions for Mode A workspace window",
+  "windows": ["workspace"],
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
+}
