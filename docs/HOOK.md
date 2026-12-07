@@ -36,9 +36,10 @@ WGC, kernel capture, elevated recorders, or a camera pointed at the monitor.
 There is no IPC. The app creates two named shared-memory pages before the first
 injection; the DLL maps the frame page read-only and the fault page with one
 writable counter. A seqlock (`seq` odd while writing) keeps readers from seeing a
-torn header or a half-written frame. On startup the app opens the page and clears
-`enabled`, so injected DLLs that survived a crash cannot keep compositing a stale
-HUD while no session is running.
+torn header or a half-written frame. On startup the app opens any existing page
+and clears `enabled` (creating it is deferred until a live session), so injected
+DLLs that survived a crash cannot keep compositing a stale HUD while no session
+is running.
 
 ### Why the app publishes pixels
 

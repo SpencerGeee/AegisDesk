@@ -19,7 +19,8 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
@@ -269,6 +270,34 @@ pub fn fault() {
     if let Some(p) = guard.as_ref() {
         // SAFETY: the fault view is alive for the lifetime of the page.
         unsafe { (*(p.faults.Value as *const FaultPage)).faults.fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
+/// Disable compositing on a page left behind by a previous process.  Opens the section only if it
+/// already exists, so a workspace-only run does not allocate a 75 MB mapping.  Injected DLLs
+/// outlive the app; without this, a crash while live would leave them painting a stale HUD.
+pub fn reset_previous() {
+    let name = HSTRING::from(GEOMETRY_NAME);
+    // SAFETY: open-only; a missing section is a no-op.  Only the header is mapped and written, and
+    // no publisher is running while the app is starting.
+    unsafe {
+        let Ok(mapping) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &name) else { return };
+        let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, PAGE_BYTES_HEADER);
+        if !view.Value.is_null() {
+            let frame = view.Value as *mut CaptureFrame;
+            if (*frame).magic == MAGIC {
+                // Stop compositing before clearing the geometry the DLL would use.
+                (*frame).enabled = 0;
+                (*frame).frame_len = 0;
+                (*frame).hwnd = 0;
+                (*frame).x = 0;
+                (*frame).y = 0;
+                (*frame).w = 0;
+                (*frame).h = 0;
+            }
+            let _ = UnmapViewOfFile(view);
+        }
+        let _ = CloseHandle(mapping);
     }
 }
 
