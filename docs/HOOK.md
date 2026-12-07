@@ -268,6 +268,13 @@ permitted; this code does not make an impermissible use permissible.
    injects again.
 3. Reboot to unload the DLL from already-injected processes.
 
+## Performance
+
+Composites are rate-limited to one per 8 ms (`MIN_GAP_MS`, checked via `GetTickCount64` in
+`hooks.rs`) so high-refresh captures or rapid multi-rect blits do not stall the capture thread.
+At 60 fps (~16.7 ms per frame) every frame composites normally, and at 120 fps the HUD remains
+smooth.
+
 ## Detection surface while live
 
 - The tray icon is **hidden** for the duration of a session — it lives on the desktop, not in the

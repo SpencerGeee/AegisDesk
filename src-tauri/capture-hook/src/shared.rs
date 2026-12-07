@@ -147,6 +147,11 @@ fn geometry() -> Option<&'static CaptureFrame> {
     Some(frame)
 }
 
+/// Eagerly map the shared geometry view so detour paths never block on initial OpenFileMappingW.
+pub fn init_view() -> bool {
+    geometry().is_some()
+}
+
 /// Seqlock read of the header.  The writer flips `seq` odd while mutating, so a stable even value
 /// means the fields are consistent.  Bounded retries: a capture call must never spin on a dead writer.
 pub fn snapshot() -> Option<Snapshot> {

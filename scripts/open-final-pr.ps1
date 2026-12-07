@@ -18,6 +18,10 @@ Set-Location $root
 & "$PSScriptRoot/build-hook.ps1"
 
 $files = @(
+    "src-tauri/Cargo.toml",
+    "src-tauri/capture-hook/Cargo.toml",
+    "src-tauri/capture-hook/src/hooks.rs",
+    "src-tauri/capture-hook/src/shared.rs",
     "src-tauri/src/win32/inject.rs",
     "src-tauri/src/win32/hotkeys.rs",
     "src-tauri/src/session.rs",

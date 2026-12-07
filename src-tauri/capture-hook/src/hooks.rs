@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::mem::{offset_of, size_of, transmute};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null_mut, slice_from_raw_parts_mut};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{HDC, ROP_CODE};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
@@ -83,6 +84,33 @@ fn enter() -> Option<Guard> {
     })
 }
 
+const MIN_GAP_MS: u64 = 8;
+static LAST_COMPOSITE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Eagerly initialize the shared-memory geometry view once the app publishes its page.
+pub fn init_view() {
+    let _ = shared::init_view();
+}
+
+/// Read the current enabled HUD snapshot from shared memory.
+fn shared() -> Option<shared::Snapshot> {
+    let snap = shared::snapshot()?;
+    (snap.enabled && !snap.rect().is_empty()).then_some(snap)
+}
+
+/// Rate-limit composites to at most once every `MIN_GAP_MS` (~125 Hz) so high-fps captures do not stall.
+fn throttled() -> bool {
+    // SAFETY: GetTickCount64 reads the monotonic system tick count with no preconditions.
+    let now = unsafe { GetTickCount64() };
+    let prev = LAST_COMPOSITE_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < MIN_GAP_MS {
+        return true;
+    }
+    LAST_COMPOSITE_MS
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+}
+
 /// Install every detour.  Called on a background thread: `DllMain` must not block on the loader or
 /// on COM/DXGI initialisation.
 pub fn install() {
@@ -97,6 +125,7 @@ fn install_inner() {
     if !shared::wait_ready(Duration::from_secs(5)) {
         return;
     }
+    init_view();
     let mut installed = 0usize;
     // SAFETY: MinHook must be initialised before any hook is created; every call below is checked.
     unsafe {
@@ -360,18 +389,17 @@ fn gdi_composite(dest: HDC, src: HDC, x: i32, y: i32, cx: i32, cy: i32, sx: i32,
         if cx <= 0 || cy <= 0 || !composite::is_memory_dc(dest) {
             return;
         }
-        let Some(snap) = shared::snapshot() else { return };
-        if !snap.enabled || snap.rect().is_empty() {
-            return;
+        let Some(snap) = shared() else { return };
+        if !throttled() {
+            let Some(dest_origin) = composite::dc_origin(dest) else { return };
+            let Some(src_origin) = composite::dc_origin(src) else { return };
+            let dest_rect = Rect { x: dest_origin.x + x, y: dest_origin.y + y, w: cx, h: cy };
+            let (src_w, src_h) = stretch.unwrap_or((cx, cy));
+            let src_rect = Rect { x: src_origin.x + sx, y: src_origin.y + sy, w: src_w, h: src_h };
+            let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), src_rect, dest_rect) else { return };
+            let Some(frame) = composite::hud() else { return };
+            composite::paint_dc(dest, &mapping, &frame);
         }
-        let Some(dest_origin) = composite::dc_origin(dest) else { return };
-        let Some(src_origin) = composite::dc_origin(src) else { return };
-        let dest_rect = Rect { x: dest_origin.x + x, y: dest_origin.y + y, w: cx, h: cy };
-        let (src_w, src_h) = stretch.unwrap_or((cx, cy));
-        let src_rect = Rect { x: src_origin.x + sx, y: src_origin.y + sy, w: src_w, h: src_h };
-        let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), src_rect, dest_rect) else { return };
-        let Some(frame) = composite::hud() else { return };
-        composite::paint_dc(dest, &mapping, &frame);
     }));
     if result.is_err() {
         shared::fault();
@@ -384,28 +412,27 @@ fn printwindow_composite(target: HWND, hdc: HDC) {
         if !composite::is_memory_dc(hdc) {
             return;
         }
-        let Some(snap) = shared::snapshot() else { return };
-        if !snap.enabled || snap.rect().is_empty() {
-            return;
+        let Some(snap) = shared() else { return };
+        if !throttled() {
+            let mut window = RECT::default();
+            // SAFETY: plain Win32 query on a window this process may capture (same user).
+            if unsafe { GetWindowRect(target, &mut window) }.is_err() {
+                return;
+            }
+            let w = window.right - window.left;
+            let h = window.bottom - window.top;
+            // `PrintWindow(overlay)` writes the window at (0,0) of the DC, so the HUD's screen rect has
+            // to be re-based.  Foreign windows keep their screen coordinates.
+            let screen = if snap.hwnd != 0 && target.0 as isize == snap.hwnd {
+                Rect { x: 0, y: 0, w, h }
+            } else {
+                let origin = composite::dc_origin(hdc).unwrap_or_default();
+                Rect { x: window.left + origin.x, y: window.top + origin.y, w, h }
+            };
+            let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), screen, screen) else { return };
+            let Some(frame) = composite::hud() else { return };
+            composite::paint_dc(hdc, &mapping, &frame);
         }
-        let mut window = RECT::default();
-        // SAFETY: plain Win32 query on a window this process may capture (same user).
-        if unsafe { GetWindowRect(target, &mut window) }.is_err() {
-            return;
-        }
-        let w = window.right - window.left;
-        let h = window.bottom - window.top;
-        // `PrintWindow(overlay)` writes the window at (0,0) of the DC, so the HUD's screen rect has
-        // to be re-based.  Foreign windows keep their screen coordinates.
-        let screen = if snap.hwnd != 0 && target.0 as isize == snap.hwnd {
-            Rect { x: 0, y: 0, w, h }
-        } else {
-            let origin = composite::dc_origin(hdc).unwrap_or_default();
-            Rect { x: window.left + origin.x, y: window.top + origin.y, w, h }
-        };
-        let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), screen, screen) else { return };
-        let Some(frame) = composite::hud() else { return };
-        composite::paint_dc(hdc, &mapping, &frame);
     }));
     if result.is_err() {
         shared::fault();
@@ -486,8 +513,8 @@ unsafe fn composite_frame(info: *mut DXGI_OUTDUPL_FRAME_INFO, resource: *mut *mu
     if !info.is_null() && unsafe { (*info).LastPresentTime } == 0 && unsafe { (*info).AccumulatedFrames } == 0 {
         return;
     }
-    let Some(snap) = shared::snapshot() else { return };
-    if !snap.enabled || snap.rect().is_empty() {
+    let Some(snap) = shared() else { return };
+    if throttled() {
         return;
     }
     let original = unsafe { *resource };
