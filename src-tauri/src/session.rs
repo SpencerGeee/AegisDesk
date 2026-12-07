@@ -6,7 +6,7 @@ use crate::llm::{AuthCredentialProvider, ChatMessage, CompletionRequest, MediaAt
 use crate::state::{spawn_llm_stream, AppState, Mode, StreamOutcome};
 use crate::stt::{self, vad, AudioFrame, SpeakerChannel, SttPreference, TranscriptDelta, FRAME, RATE};
 use crate::telemetry::collector::{self, TelemetryEvent};
-use crate::win32::{hotkeys, screen_ocr, stealth, wasapi};
+use crate::win32::{bootstrap, hotkeys, screen_ocr, stealth, wasapi};
 use ringbuf::traits::{Consumer, Split};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -114,7 +114,10 @@ fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
         });
         let _ = tx.send(ok);
     })?;
-    Ok(rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false))
+    let locked = rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false);
+    // The install path only tries once; reconcile all tracked top-levels here before the first show.
+    let reconciled = stealth::assert_all() > 0;
+    Ok(locked || reconciled)
 }
 
 pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPreference) -> anyhow::Result<LiveSession> {
@@ -175,6 +178,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         overlay.show()?;
     }
     state.set_mode(if project_id.is_some() { Mode::ModeBBound } else { Mode::ModeBStandalone });
+    bootstrap::keep_awake(true);
     let hotkey_errors = hotkeys::register(app);
 
     let status = Arc::new(Mutex::new(LiveStatus {
@@ -201,20 +205,20 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         current_stream: Mutex::new(None),
     };
 
-    // 5 s affinity watchdog (PRD §4.3 StealthDegraded → ReassertAffinity).
+    // 700 ms affinity watchdog (PRD §4.3 StealthDegraded → ReassertAffinity).  The reconciler knows
+    // every owned top-level, not just the original overlay handle, and retries off the async thread.
     {
         let (app2, stop2) = (app.clone(), stop.clone());
         rt.tasks.push(tauri::async_runtime::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(5));
+            let mut iv = tokio::time::interval(Duration::from_millis(700));
             while !stop2.load(Ordering::Relaxed) {
                 iv.tick().await;
                 let st = app2.state::<AppState>();
-                let raw = st.overlay_hwnd.load(Ordering::Relaxed);
                 let hidden = st.stealth.lock().map(|s| s.panic_hidden).unwrap_or(false);
-                if raw == 0 || hidden {
+                if hidden {
                     continue;
                 }
-                let ok = stealth::verify(raw) || tokio::task::spawn_blocking(move || stealth::assert_affinity(raw)).await.unwrap_or(false);
+                let ok = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
                 if !ok && st.settings().await.safety_autohide {
                     if let Some(w) = app2.get_webview_window("overlay") {
                         let _ = w.hide();
@@ -355,11 +359,17 @@ fn ocr_pass(app: &AppHandle, session_id: &str, screen: &RwLock<ScreenContext>, f
 fn ocr_loop(app: AppHandle, session_id: String, stop: Arc<AtomicBool>, screen: Arc<RwLock<ScreenContext>>) {
     let mut last_fg = 0isize;
     let mut last_pass = Instant::now() - Duration::from_secs(10);
+    let mut n: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
+        n = n.wrapping_add(1);
+        // 2.7–3.3 s jitter derived from the counter; no RNG dependency.  A fixed 3.000 s OCR pulse is
+        // both a CPU fingerprint and a visible periodic hitch on low-power machines.
+        let period = Duration::from_millis(2700 + (n.wrapping_mul(2_654_435_761) % 600));
         let fg = screen_ocr::foreground().map(|f| f.0).unwrap_or(0);
-        // ponytail: polls foreground every 500 ms instead of SetWinEventHook(EVENT_SYSTEM_FOREGROUND); same trigger semantics.
-        if fg != last_fg || last_pass.elapsed() >= Duration::from_secs(3) {
+        // Polling every 500 ms is cheaper than a second WinEvent hook for the OCR loop; the stealth
+        // reconciler already owns the capture-affinity hooks.
+        if fg != last_fg || last_pass.elapsed() >= period {
             last_fg = fg;
             last_pass = Instant::now();
             if let Err(e) = ocr_pass(&app, &session_id, &screen, false) {
@@ -625,6 +635,8 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
         t.abort();
     }
     crate::state::cancel_stream(app, None);
+    bootstrap::keep_awake(false);
+    stealth::teardown();
     hotkeys::unregister(app);
     if let Some(w) = app.get_webview_window("overlay") {
         let _ = w.hide();
@@ -721,6 +733,7 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
     let overlay = app.get_webview_window("overlay").ok_or_else(|| anyhow::anyhow!("overlay window missing"))?;
     if let Some(ct) = click_through {
         overlay.set_ignore_cursor_events(ct)?;
+        stealth::set_interactive(!ct);
         update_stealth(app, |s| s.click_through_enabled = ct);
     }
     if let Some(o) = opacity {
@@ -735,8 +748,7 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
             overlay.hide()?;
             crate::state::cancel_stream(app, None);
         } else {
-            let raw = state.overlay_hwnd.load(Ordering::Relaxed);
-            let ok = tokio::task::spawn_blocking(move || stealth::assert_affinity(raw)).await.unwrap_or(false);
+            let ok = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
             update_stealth(app, |s| {
                 s.excluded_from_capture = ok;
                 s.last_verified_unix_ms = now_ms();

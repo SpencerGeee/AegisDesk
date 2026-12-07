@@ -434,6 +434,8 @@ fn show_workspace(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // DPI awareness and WebView2 flags must be set before Tauri creates either window.
+    win32::bootstrap::init();
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -446,7 +448,7 @@ pub fn run() {
             let close = MenuItem::with_id(app, "close_overlay", "Close Overlay", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit AegisDesk", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &overlay, &close, &quit])?;
-            let mut tray = TrayIconBuilder::with_id("main").tooltip("AegisDesk").menu(&menu).on_menu_event(|app, ev| {
+            let mut tray = TrayIconBuilder::with_id("main").tooltip(win32::bootstrap::display_name()).menu(&menu).on_menu_event(|app, ev| {
                 let app = app.clone();
                 match ev.id().as_ref() {
                     "open" => show_workspace(&app),

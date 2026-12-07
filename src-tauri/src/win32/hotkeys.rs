@@ -26,6 +26,13 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+ArrowDown", Action::Nudge(0, 24)),
 ];
 
+/// Tried in order when the primary combo is already claimed by another process.
+const FALLBACKS: &[(&str, &str)] = &[
+    ("Ctrl+Shift+T", "Ctrl+Alt+T"),
+    ("Ctrl+Shift+O", "Ctrl+Alt+O"),
+    ("Ctrl+Shift+S", "Ctrl+Alt+S"),
+];
+
 fn bind(app: &AppHandle, key: &str, action: Action) -> anyhow::Result<()> {
     app.global_shortcut().on_shortcut(key, move |app, _s, ev| {
         if ev.state() == ShortcutState::Pressed {
@@ -36,10 +43,20 @@ fn bind(app: &AppHandle, key: &str, action: Action) -> anyhow::Result<()> {
 }
 
 pub fn register(app: &AppHandle) -> Vec<String> {
-    BINDINGS
-        .iter()
-        .filter_map(|(k, a)| bind(app, k, *a).err().map(|e| format!("{k}: {e}")))
-        .collect()
+    let mut errors = Vec::new();
+    for (k, a) in BINDINGS {
+        if let Err(e) = bind(app, k, *a) {
+            let alt = FALLBACKS.iter().find(|(primary, _)| primary == k).map(|(_, alt)| *alt);
+            match alt {
+                Some(alt) => match bind(app, alt, *a) {
+                    Ok(()) => tracing::warn!("{k} taken ({e}); bound fallback {alt}"),
+                    Err(e2) => errors.push(format!("{k}: {e} / fallback {alt}: {e2}")),
+                },
+                None => errors.push(format!("{k}: {e}")),
+            }
+        }
+    }
+    errors
 }
 
 pub fn unregister(app: &AppHandle) {

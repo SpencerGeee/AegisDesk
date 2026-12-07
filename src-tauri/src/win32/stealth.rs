@@ -1,15 +1,33 @@
-//! Capture-exclusion for the overlay HWND (FR-B1/B2, PRD §4.3).
-//! Always targets the top-level window, verifies with GetWindowDisplayAffinity, and re-asserts on DWM/display changes.
+//! Capture-exclusion for the overlay and its owned top-level HWNDs (FR-B1/B2, PRD §4.3).
+//!
+//! The overlay is deliberately not a normal window: it is never activated by a click, it is excluded
+//! from DWM-backed capture, and it must stay that way across desktop switches, DWM restarts, display
+//! topology changes and lock/unlock.  This module owns a small reconciler instead of trusting a single
+//! successful `SetWindowDisplayAffinity` call:
+//!
+//! * every installed top-level HWND is tracked;
+//! * a WinEvent hook asks for a re-assert on foreground / desktop switch / destroy;
+//! * a 700 ms watchdog re-asserts even if the hook is missed;
+//! * re-asserts run on a worker thread, never on the WebView2 UI thread;
+//! * `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE` unless the HUD is in interactive typing mode.
+//!
+//! Legacy BitBlt/PrintWindow capture is intentionally out of scope; see `docs/STEALTH.md`.
+
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, GWL_EXSTYLE, WDA_EXCLUDEFROMCAPTURE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindow, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+const SUBCLASS_ID: usize = 0xAE61;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StealthStatus {
@@ -21,11 +39,46 @@ pub struct StealthStatus {
     pub dwm_recovery_count: u32,
 }
 
-/// Called from the subclass proc after a DWM/display event re-assert (arg: verified ok).
-static ON_RECOVER: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+type RecoverFn = Arc<dyn Fn(bool) + Send + Sync>;
+
+static REGISTRY: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+static HOOKS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+static RECOVER: OnceLock<Mutex<Option<RecoverFn>>> = OnceLock::new();
+/// The HUD is interactive only while the ask box is focused.  In every other state a click must not
+/// steal focus from the call / browser window.
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+static REASSERTING: AtomicBool = AtomicBool::new(false);
+static PREV_FG: AtomicIsize = AtomicIsize::new(0);
+
+fn registry() -> &'static Mutex<Vec<isize>> {
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn hooks() -> &'static Mutex<Vec<isize>> {
+    HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn recover_slot() -> &'static Mutex<Option<RecoverFn>> {
+    RECOVER.get_or_init(|| Mutex::new(None))
+}
+
+fn targets() -> Vec<isize> {
+    registry().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn notify(ok: bool) {
+    let cb = recover_slot().lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb(ok);
+    }
+}
 
 pub fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
+}
+
+fn is_window(raw: isize) -> bool {
+    raw != 0 && unsafe { IsWindow(hwnd(raw)).as_bool() }
 }
 
 pub fn verify(raw: isize) -> bool {
@@ -33,11 +86,35 @@ pub fn verify(raw: isize) -> bool {
     unsafe { GetWindowDisplayAffinity(hwnd(raw), &mut out).is_ok() && out == WDA_EXCLUDEFROMCAPTURE.0 }
 }
 
-/// SetWindowDisplayAffinity + verify, retry up to 3x with 50ms backoff.
-pub fn assert_affinity(raw: isize) -> bool {
+/// Apply tool-window and activation styles for the current interactive mode.  A style change needs a
+/// frame-change so DWM/WebView2 sees the new non-client state immediately.
+fn apply_styles(h: HWND) {
+    let interactive = INTERACTIVE.load(Ordering::Relaxed);
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    let mut wanted = ex | (WS_EX_TOOLWINDOW.0 as isize);
+    if interactive {
+        wanted &= !(WS_EX_NOACTIVATE.0 as isize);
+    } else {
+        wanted |= WS_EX_NOACTIVATE.0 as isize;
+    }
+    if wanted != ex {
+        unsafe {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, wanted);
+            let _ = SetWindowPos(h, HWND::default(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Set + verify one top-level HWND.  Called from worker threads only.
+fn assert_one(raw: isize) -> bool {
+    if !is_window(raw) {
+        return false;
+    }
+    let h = hwnd(raw);
+    apply_styles(h);
     for attempt in 0..3 {
         unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd(raw), WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         }
         if verify(raw) {
             return true;
@@ -49,24 +126,192 @@ pub fn assert_affinity(raw: isize) -> bool {
     false
 }
 
-/// Apply tool-window/no-activate styles and capture exclusion. Must run on the window's UI thread (subclassing).
-pub fn install(raw: isize, on_recover: impl Fn(bool) + Send + Sync + 'static) -> bool {
-    let _ = ON_RECOVER.set(Box::new(on_recover));
-    unsafe {
-        let h = hwnd(raw);
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize);
-        let _ = SetWindowSubclass(h, Some(subclass_proc), 0xAE61, 0);
+/// Reconcile every tracked top-level window, dropping handles that Windows has destroyed.
+/// Returns the number of windows that currently have `WDA_EXCLUDEFROMCAPTURE`.
+pub fn assert_all() -> usize {
+    let mut ok = 0usize;
+    let mut dead = Vec::new();
+    for raw in targets() {
+        if assert_one(raw) {
+            ok += 1;
+        } else if !is_window(raw) {
+            dead.push(raw);
+        }
     }
-    assert_affinity(raw)
+    if !dead.is_empty() {
+        if let Ok(mut g) = registry().lock() {
+            g.retain(|raw| !dead.contains(raw));
+        }
+    }
+    ok
+}
+
+/// Set + verify one HWND without tracking it.  Kept for call sites that only have a raw handle.
+pub fn assert_affinity(raw: isize) -> bool {
+    assert_one(raw)
+}
+
+/// Re-assert on a dedicated worker.  The WinEvent callback and the UI thread must never block on
+/// `SetWindowDisplayAffinity` retries.
+fn request_reassert() {
+    if targets().is_empty() || REASSERTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("stealth-reassert".into()).spawn(|| {
+        let ok = assert_all() > 0;
+        REASSERTING.store(false, Ordering::SeqCst);
+        notify(ok);
+    });
+}
+
+/// Install styles, capture exclusion and the subclass on a top-level HWND.  Must run on the window's
+/// UI thread.  The caller should follow with `assert_all()` on a worker to allow retries.
+pub fn install(raw: isize, on_recover: impl Fn(bool) + Send + Sync + 'static) -> bool {
+    if !is_window(raw) {
+        return false;
+    }
+    if let Ok(mut slot) = recover_slot().lock() {
+        *slot = Some(Arc::new(on_recover));
+    }
+    if let Ok(mut g) = registry().lock() {
+        if !g.contains(&raw) {
+            g.push(raw);
+        }
+    }
+    start_hooks();
+    let h = hwnd(raw);
+    unsafe {
+        // Re-installing after a close must not stack subclasses.
+        let _ = RemoveWindowSubclass(h, Some(subclass_proc), SUBCLASS_ID);
+        let _ = SetWindowSubclass(h, Some(subclass_proc), SUBCLASS_ID, 0);
+    }
+    apply_styles(h);
+    let _ = unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) };
+    verify(raw)
+}
+
+/// Interactive typing mode: the HUD may take keyboard focus and a click may activate it.  Outside
+/// this mode `WM_MOUSEACTIVATE` answers `MA_NOACTIVATE`, preserving the foreground app.
+pub fn set_interactive(on: bool) {
+    INTERACTIVE.store(on, Ordering::SeqCst);
+    for raw in targets() {
+        if is_window(raw) {
+            apply_styles(hwnd(raw));
+        }
+    }
+}
+
+/// Typing mode for the HUD ask box.  Remembers the window the user was in; leaving typing restores
+/// `WS_EX_NOACTIVATE` and hands focus back only if the HUD still owns it.
+/// Returns true when the HUD should call `set_focus` (entering).
+pub fn set_typing(raw: isize, on: bool) -> bool {
+    let h = hwnd(raw);
+    if on {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg != h && !fg.0.is_null() {
+                PREV_FG.store(fg.0 as isize, Ordering::Relaxed);
+            }
+        }
+        set_interactive(true);
+        true
+    } else {
+        set_interactive(false);
+        let prev = hwnd(PREV_FG.swap(0, Ordering::Relaxed));
+        unsafe {
+            if GetForegroundWindow() == h && !prev.0.is_null() && IsWindow(prev).as_bool() {
+                let _ = SetForegroundWindow(prev);
+            }
+        }
+        false
+    }
+}
+
+/// Remove hooks and the tracked-window list.  The subclass is intentionally left on the HWND: it is
+/// cheap, owned by this process, and `install` replaces it on the next launch.  Removing it from the
+/// async close path would violate comctl32's owning-thread rule.
+pub fn teardown() {
+    if let Ok(mut g) = hooks().lock() {
+        for raw in g.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut _));
+            }
+        }
+    }
+    if let Ok(mut g) = registry().lock() {
+        g.clear();
+    }
+    if let Ok(mut slot) = recover_slot().lock() {
+        *slot = None;
+    }
+    PREV_FG.store(0, Ordering::Relaxed);
+    INTERACTIVE.store(false, Ordering::SeqCst);
+}
+
+fn start_hooks() {
+    let mut g = match hooks().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if !g.is_empty() {
+        return;
+    }
+    for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_OBJECT_DESTROY] {
+        let h = unsafe { SetWinEventHook(event, event, HMODULE::default(), Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT) };
+        if !h.0.is_null() {
+            g.push(h.0 as isize);
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(_hook: HWINEVENTHOOK, event: u32, h: HWND, _object: i32, _child: i32, _thread: u32, _time: u32) {
+    if event == EVENT_OBJECT_DESTROY {
+        let raw = h.0 as isize;
+        let known = registry().lock().map(|g| g.contains(&raw)).unwrap_or(false);
+        if !known {
+            return;
+        }
+        if let Ok(mut g) = registry().lock() {
+            g.retain(|x| *x != raw);
+        }
+    }
+    request_reassert();
 }
 
 unsafe extern "system" fn subclass_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    if matches!(msg, WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED) {
-        let ok = assert_affinity(h.0 as isize);
-        if let Some(cb) = ON_RECOVER.get() {
-            cb(ok);
+    match msg {
+        WM_MOUSEACTIVATE => {
+            // A click on the HUD must not blur the interviewer's window unless the ask box owns
+            // interaction.  Returning MA_NOACTIVATE also keeps WebView2 from treating the click as
+            // an activation and throttling the renderer.
+            if INTERACTIVE.load(Ordering::Relaxed) {
+                return LRESULT(MA_ACTIVATE as isize);
+            }
+            return LRESULT(MA_NOACTIVATE as isize);
         }
+        WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // Do not call SetWindowDisplayAffinity here: this is the UI thread.  Coalesce and
+            // reconcile on a worker instead.
+            request_reassert();
+        }
+        _ => {}
     }
     DefSubclassProc(h, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_handle_is_not_a_target() {
+        assert!(!assert_affinity(0));
+    }
+
+    #[test]
+    fn teardown_is_idempotent() {
+        teardown();
+        teardown();
+        assert!(targets().is_empty());
+    }
 }
