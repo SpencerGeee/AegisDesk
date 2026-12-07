@@ -6,7 +6,10 @@ and attach it to the stealth PR.
 
 ## Prerequisites
 
-- A build from the `stealth/hardening` branch.
+- A build from the branch under test.
+- The capture hook staged:
+  `powershell -ExecutionPolicy Bypass -File scripts/build-hook.ps1`
+  (design and limits: [`docs/HOOK.md`](../../docs/HOOK.md)).
 - Two monitors if possible (one for the overlay, one for the capture harness).
 - Display scaling set to 125% on at least one monitor.
 - OBS installed with both **Game Capture (Windows Graphics Capture)** and
@@ -21,12 +24,17 @@ and attach it to the stealth PR.
 For every row:
 
 1. Launch the overlay in standalone mode and confirm the stealth badge is green.
-2. Put a distinctive visual on the overlay (the answer card is enough).
-3. Start the capture harness on the other monitor.
-4. Capture for at least 10 seconds.
-5. Review the recording/frame. Mark **PASS** if the overlay is absent, **FAIL**
-   if any part of the HUD is visible.
-6. Stop the capture and close the overlay.
+2. Confirm the hook dot is green (legacy rows) or idle/green (WGC rows); hover it
+   to see the armed process count.
+3. Put a distinctive visual on the overlay (the answer card is enough).
+4. Start the capture harness on the other monitor.
+5. Capture for at least 10 seconds. Move the HUD halfway across the monitor
+   boundary during the capture.
+6. Review the recording/frame. For WGC rows mark **PASS** if the overlay is
+   absent. For legacy rows mark **PASS** only if the HUD is present, at the
+   on-screen position, clipped rather than wrapped, and without tearing; mark
+   **FAIL** if it is missing, offset, or duplicated.
+7. Stop the capture and close the overlay.
 
 ### Matrix
 
@@ -39,10 +47,17 @@ For every row:
 | 5 | Teams screen share | WGC | Absent | | |
 | 6 | Google Meet screen share | WGC | Absent | | |
 | 7 | OBS Game Capture | WGC | Absent | | |
-| 8 | OBS Display Capture | DXGI | Present | | known limitation |
-| 9 | ShareX screen capture | BitBlt | Present | | known limitation |
-| 10 | ShareX `PrintWindow` | GDI | Present | | known limitation |
+| 8 | OBS Display Capture | DXGI | Present, composited | | requires hook |
+| 9 | ShareX screen capture | BitBlt | Present, composited | | requires hook |
+| 10 | ShareX `PrintWindow` | GDI | Present, composited | | requires hook |
 | 11 | Game Bar recording | WGC | Absent | | |
+
+Rows 8–10 pass only with the hook staged and the pill green. Their pass criterion
+is fidelity to the screen, not absence. A black rectangle where the HUD should
+be is a failure. If the DLL is absent, record the row as `SKIP (no hook)` rather
+than FAIL, and note the pill colour. On a perfectly static desktop a DXGI
+recorder may keep showing its last acquired frame; nudge the mouse over the
+captured window once before judging a missing HUD.
 
 ## Recovery tests
 
@@ -59,6 +74,9 @@ showing the desktop.
 | R6 | Focus the ask box, type, press Escape | HUD takes focus only while typing; previous window regains focus |
 | R7 | Leave the session idle for 30 minutes | Display stays awake; affinity never drops |
 | R8 | Close and relaunch the overlay | No duplicate hooks/subclass; affinity verified before first show |
+| R9 | Close the session while a recorder is running | Hook goes idle; the next capture shows neither HUD nor a stale ghost |
+| R10 | Start the overlay while Chrome/OBS is already running | Hook pill reaches green within ~5 s; first legacy capture includes the HUD |
+| R11 | Relaunch AegisDesk, reuse an already-injected browser | Per-pid claim mutex prevents a second detour layer; pill green; no duplicated HUD |
 
 ## Recording the result
 
@@ -69,8 +87,9 @@ Build:
 Windows version:
 GPU / driver:
 Displays and scaling:
+Hook: present / absent, pill green / amber / red, injected pids
 WGC rows: PASS/FAIL
-Legacy rows: PASS/FAIL (expected FAIL/Present)
+Legacy rows: PASS/FAIL/SKIP (HUD present, correctly clipped)
 Recovery rows: PASS/FAIL
 Notes:
 ```

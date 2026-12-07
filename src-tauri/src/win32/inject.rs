@@ -1,0 +1,401 @@
+//! Injects the capture-hook DLL into processes that own a visible top-level window.
+//!
+//! This is the user-mode half of `docs/HOOK.md`: no driver, no signing, no PPL bypass.  A jittered
+//! sweep (2.4–3.6 s) enumerates visible windows, matches their image names against the target list,
+//! and calls `CreateRemoteThread` + `LoadLibraryW` once per pid.  The DLL itself claims a per-pid
+//! named mutex, so a second injection in the same process is a no-op even if this process restarts.
+//!
+//! Targets that cannot be opened are reported as `skipped_elevated`; the HUD turns the hook pill
+//! amber so the operator knows to relaunch elevated.  Hooks are deliberately **not** removed on
+//! session close: the DLL's detours become passthrough when `enabled = 0`, and live unhooking is
+//! riskier than leaving them idle.
+
+use serde::Serialize;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use windows::core::{s, Error, HSTRING};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+use windows::Win32::System::Threading::{
+    CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenProcess, WaitForSingleObject, LPTHREAD_START_ROUTINE, PROCESS_CREATE_THREAD,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+
+use crate::win32::capture;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HookStatus {
+    /// Pids where the DLL was loaded successfully during this session.
+    pub injected: Vec<u32>,
+    /// Visible targets that could not be opened (usually because they are elevated).
+    pub skipped_elevated: Vec<u32>,
+    pub needs_elevation: bool,
+    pub dll_present: bool,
+    /// Panics observed inside a detour (fault page, all processes).
+    pub faults: u32,
+}
+
+static LIVE: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static STATUS: OnceLock<Mutex<HookStatus>> = OnceLock::new();
+static DLL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn status() -> &'static Mutex<HookStatus> {
+    STATUS.get_or_init(|| Mutex::new(HookStatus::default()))
+}
+
+/// Start the jittered injection sweep.  Idempotent; the worker exits on `stop()`.
+pub fn start() {
+    LIVE.store(true, Ordering::SeqCst);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("capture-inject".into()).spawn(|| {
+        let mut n: u64 = 0;
+        while LIVE.load(Ordering::Relaxed) {
+            n = n.wrapping_add(1);
+            if let Err(e) = sweep_once() {
+                tracing::debug!("capture hook sweep: {e:#}");
+            }
+            // 2.4–3.6 s, deterministic per sweep, sliced so stop() is responsive.
+            let total = 2400 + (n.wrapping_mul(2_654_435_761) % 1200);
+            let mut slept = 0;
+            while slept < total && LIVE.load(Ordering::Relaxed) {
+                let step = 100.min(total - slept);
+                std::thread::sleep(Duration::from_millis(step));
+                slept += step;
+            }
+        }
+        STARTED.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
+        LIVE.store(false, Ordering::SeqCst);
+        tracing::warn!("capture hook: could not start injection worker");
+    }
+}
+
+/// Stop sweeping.  Existing detours stay installed and become passthrough on `capture::teardown()`.
+pub fn stop() {
+    LIVE.store(false, Ordering::SeqCst);
+}
+
+/// Snapshot for `overlay_get_status`.  Cheap: no process enumeration on the command path.
+pub fn sweep() -> HookStatus {
+    let mut s = status().lock().map(|s| s.clone()).unwrap_or_default();
+    s.dll_present = dll_path().is_some();
+    s.faults = capture::faults();
+    s
+}
+
+fn sweep_once() -> anyhow::Result<()> {
+    let dll = dll_path();
+    let mut next = HookStatus { dll_present: dll.is_some(), faults: capture::faults(), ..Default::default() };
+    if dll.is_none() {
+        publish(next);
+        return Ok(());
+    }
+    let dll = dll.expect("checked above");
+    let targets = targets();
+    let blocklist = blocklist();
+    let visible = visible_pids();
+    let me = std::process::id();
+    let mut injected: HashSet<u32> = status().lock().map(|s| s.injected.iter().copied().collect()).unwrap_or_default();
+    injected.retain(|pid| *pid != me && is_alive(*pid));
+
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) => h,
+        Err(e) => anyhow::bail!("process snapshot failed: {e}"),
+    };
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut first = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while first {
+        let pid = entry.th32ProcessID;
+        let name = exe_name(&entry);
+        if pid != 0 && pid != me && visible.contains(&pid) && targets.contains(&name) && !blocklist.contains(&name) && !injected.contains(&pid) {
+            match inject(pid, dll) {
+                Ok(()) => {
+                    tracing::info!("capture hook injected into {name} ({pid})");
+                    injected.insert(pid);
+                }
+                Err(InjectError::Elevated) => next.skipped_elevated.push(pid),
+                Err(InjectError::Failed(e)) => tracing::debug!("capture hook: {name} ({pid}) not injected: {e}"),
+            }
+        }
+        first = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    // SAFETY: the snapshot handle is owned by this function.
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    next.injected = injected.into_iter().collect();
+    next.injected.sort_unstable();
+    next.skipped_elevated.sort_unstable();
+    next.skipped_elevated.dedup();
+    next.needs_elevation = !next.skipped_elevated.is_empty();
+    publish(next);
+    Ok(())
+}
+
+fn publish(next: HookStatus) {
+    if let Ok(mut s) = status().lock() {
+        *s = next;
+    }
+}
+
+fn exe_name(entry: &PROCESSENTRY32W) -> String {
+    let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+    String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase()
+}
+
+/// Default target set: browsers, meeting clients, recorders and remote-support tools that can be
+/// injected without PPL tricks.  `AEGISDESK_HOOK_TARGETS` replaces the list (comma separated).
+fn targets() -> HashSet<String> {
+    if let Ok(raw) = std::env::var("AEGISDESK_HOOK_TARGETS") {
+        let custom: HashSet<String> = raw.split(',').map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()).collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "firefox.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "zoom.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "slack.exe",
+        "discord.exe",
+        "webex.exe",
+        "webexmta.exe",
+        "obs64.exe",
+        "obs32.exe",
+        "sharex.exe",
+        "snippingtool.exe",
+        "screenclippinghost.exe",
+        "gamebar.exe",
+        "anydesk.exe",
+        "teamviewer.exe",
+        "rustdesk.exe",
+        "parsec.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Never touch these, even when a user override matches by accident.
+fn blocklist() -> HashSet<String> {
+    let mut out: HashSet<String> = [
+        "system",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "winlogon.exe",
+        "explorer.exe",
+        "dwm.exe",
+        "audiodg.exe",
+        "aegisdesk.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Ok(raw) = std::env::var("AEGISDESK_HOOK_BLOCKLIST") {
+        out.extend(raw.split(',').map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()));
+    }
+    out
+}
+
+fn normalize_exe(s: &str) -> String {
+    let s = s.to_ascii_lowercase();
+    if s.is_empty() || s.contains('.') {
+        s
+    } else {
+        format!("{s}.exe")
+    }
+}
+
+/// Pids that own at least one visible top-level window.  Renderer/utility children are skipped,
+/// which keeps injection limited to the process that actually performs screen capture.
+fn visible_pids() -> HashSet<u32> {
+    static VISIBLE: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    let slot = VISIBLE.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut g) = slot.lock() {
+        g.clear();
+    }
+    // SAFETY: the callback only touches the static set.
+    unsafe {
+        let _ = EnumWindows(Some(enum_window), LPARAM(slot as *const _ as isize));
+    }
+    slot.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let slot = &*(lparam.0 as *const Mutex<HashSet<u32>>);
+    if IsWindowVisible(hwnd).as_bool() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            if let Ok(mut g) = slot.lock() {
+                g.insert(pid);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn is_alive(pid: u32) -> bool {
+    // SAFETY: query-only handle, closed immediately.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn dll_path() -> Option<&'static Path> {
+    DLL_PATH
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(p) = std::env::var_os("AEGISDESK_HOOK_DLL") {
+                candidates.push(PathBuf::from(p));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("aegisdesk_hook.dll"));
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("binaries").join("aegisdesk_hook.dll"));
+                candidates.push(cwd.join("src-tauri").join("binaries").join("aegisdesk_hook.dll"));
+                candidates.push(cwd.join("capture-hook").join("target").join("release").join("aegisdesk_hook.dll"));
+                candidates.push(cwd.join("src-tauri").join("capture-hook").join("target").join("release").join("aegisdesk_hook.dll"));
+            }
+            candidates.into_iter().find(|p| p.is_file())
+        })
+        .as_deref()
+}
+
+enum InjectError {
+    Elevated,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for InjectError {
+    fn from(e: anyhow::Error) -> Self {
+        InjectError::Failed(e)
+    }
+}
+
+fn inject(pid: u32, dll: &Path) -> Result<(), InjectError> {
+    let access = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
+    // SAFETY: plain process-handle Win32 calls; every handle is closed on every path.
+    unsafe {
+        let process = match OpenProcess(access, false, pid) {
+            Ok(h) => h,
+            Err(e) => return Err(if is_access_denied(&e) { InjectError::Elevated } else { InjectError::Failed(e.into()) }),
+        };
+        let result = inject_with(process, dll);
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
+unsafe fn inject_with(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
+    let mut wow64 = BOOL(0);
+    if IsWow64Process(process, &mut wow64).is_ok() && wow64.as_bool() {
+        // The DLL is x64; a 32-bit target needs a second build.
+        return Err(InjectError::Failed(anyhow::anyhow!("32-bit target")));
+    }
+    let mut path: Vec<u16> = dll.as_os_str().encode_wide().collect();
+    path.push(0);
+    let bytes = path.len() * std::mem::size_of::<u16>();
+    let remote = VirtualAllocEx(process, None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if remote.is_null() {
+        return Err(InjectError::Failed(Error::from_win32().into()));
+    }
+    let written = windows::Win32::System::Diagnostics::Debug::WriteProcessMemory(process, remote, path.as_ptr() as *const c_void, bytes, None);
+    if let Err(e) = written {
+        let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        return Err(InjectError::Failed(e.into()));
+    }
+    let kernel32 = match GetModuleHandleW(&HSTRING::from("kernel32.dll")) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            return Err(InjectError::Failed(e.into()));
+        }
+    };
+    let load_library = GetProcAddress(kernel32, s!("LoadLibraryW"));
+    let Some(load_library) = load_library else {
+        let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        return Err(InjectError::Failed(anyhow::anyhow!("LoadLibraryW not found")));
+    };
+    let start: LPTHREAD_START_ROUTINE = Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut c_void) -> u32>(
+        load_library,
+    ));
+    let thread = match CreateRemoteThread(process, None, 0, start, Some(remote), 0, None) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            return Err(InjectError::Failed(e.into()));
+        }
+    };
+    let waited = WaitForSingleObject(thread, 10_000);
+    let mut exit_code = 0u32;
+    let _ = GetExitCodeThread(thread, &mut exit_code);
+    let _ = CloseHandle(thread);
+    let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    if waited != WAIT_OBJECT_0 {
+        return Err(InjectError::Failed(anyhow::anyhow!("remote thread timed out")));
+    }
+    // LoadLibraryW returns an HMODULE; the low DWORD is the thread exit code.
+    if exit_code == 0 {
+        return Err(InjectError::Failed(anyhow::anyhow!("LoadLibraryW failed in target")));
+    }
+    Ok(())
+}
+
+fn is_access_denied(e: &Error) -> bool {
+    e.code().0 == 0x8007_0005u32 as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_targets_are_lowercase_exe_names() {
+        std::env::remove_var("AEGISDESK_HOOK_TARGETS");
+        let t = targets();
+        assert!(t.contains("chrome.exe"));
+        assert!(t.iter().all(|n| n.ends_with(".exe")));
+    }
+
+    #[test]
+    fn normalize_adds_extension() {
+        assert_eq!(normalize_exe("OBS64"), "obs64.exe");
+        assert_eq!(normalize_exe("obs64.exe"), "obs64.exe");
+    }
+}

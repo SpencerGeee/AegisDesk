@@ -36,6 +36,21 @@ pub struct AppSettings {
     pub ocr_enabled: bool,
     pub safety_autohide: bool,
     pub capture_candidate_mic: bool,
+    /// Live web search for questions outside the repo (native grounding or injected results).
+    #[serde(default = "yes")]
+    pub web_search: bool,
+    /// Bumped when a new default provider ships, so saved chains pick it up once (and a later removal sticks).
+    #[serde(default)]
+    pub providers_rev: u32,
+    /// GitHub OAuth App client ID for device-flow sign-in (public value, not a secret).
+    #[serde(default)]
+    pub github_client_id: String,
+}
+
+pub const PROVIDERS_REV: u32 = 1;
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -49,6 +64,9 @@ impl Default for AppSettings {
             ocr_enabled: true,
             safety_autohide: true,
             capture_candidate_mic: true,
+            web_search: true,
+            providers_rev: PROVIDERS_REV,
+            github_client_id: String::new(),
         }
     }
 }
@@ -86,7 +104,15 @@ impl AppState {
     }
 
     pub async fn settings(&self) -> AppSettings {
-        self.db.call(|c| repo::get_setting::<AppSettings>(c, "app")).await.ok().flatten().unwrap_or_default()
+        let mut s: AppSettings = self.db.call(|c| repo::get_setting::<AppSettings>(c, "app")).await.ok().flatten().unwrap_or_default();
+        if s.providers_rev < 1 {
+            // rev 1: OpenCode Zen (free models) leads the chain.
+            if !s.providers.iter().any(|p| p.credential_id.as_deref() == Some("opencode_zen")) {
+                s.providers.insert(0, llm::zen());
+            }
+            s.providers_rev = PROVIDERS_REV;
+        }
+        s
     }
 
     pub fn set_mode(&self, m: Mode) {
@@ -112,6 +138,8 @@ pub struct TokenEvent {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<llm::web::WebSource>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,6 +160,7 @@ pub struct StreamOutcome {
     pub total_ms: f64,
     /// Instant the first token reached the IPC emitter (HUD paint ≈ +1 rAF).
     pub first_token_at: Option<Instant>,
+    pub sources: Vec<llm::web::WebSource>,
 }
 
 /// Stream an LLM completion to the UI as `llm:token` events batched at ~16 ms (60 fps). Returns the handle id
@@ -147,7 +176,7 @@ where
         let state = app2.state::<AppState>();
         let chain = state.settings().await.providers;
         let emit = |delta: String, is_final: bool, usage: Option<Usage>, error: Option<String>, provider: Option<String>| {
-            let _ = app2.emit("llm:token", TokenEvent { handle_id: hid.clone(), delta_text: delta, is_final, usage, error, provider });
+            let _ = app2.emit("llm:token", TokenEvent { handle_id: hid.clone(), delta_text: delta, is_final, usage, error, provider, sources: None });
         };
         let t0 = Instant::now();
         let result: anyhow::Result<StreamOutcome> = async {
@@ -160,6 +189,12 @@ where
                 if let Some(v) = c.input_tokens { out.usage.input_tokens = v; }
                 if let Some(v) = c.cached_tokens { out.usage.cached_tokens = v; }
                 if let Some(v) = c.output_tokens { out.usage.output_tokens = v; }
+                if !c.sources.is_empty() {
+                    for s in c.sources {
+                        if !out.sources.contains(&s) { out.sources.push(s); }
+                    }
+                    let _ = app2.emit("llm:token", TokenEvent { handle_id: hid.clone(), delta_text: String::new(), is_final: false, usage: None, error: None, provider: None, sources: Some(out.sources.clone()) });
+                }
                 if c.delta_text.is_empty() { continue; }
                 if out.ttft_ms.is_none() {
                     out.ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
@@ -209,7 +244,7 @@ pub fn cancel_stream(app: &AppHandle, handle_id: Option<&str>) -> usize {
     for id in ids {
         if let Some(h) = s.remove(&id) {
             h.abort();
-            let _ = app.emit("llm:token", TokenEvent { handle_id: id, delta_text: String::new(), is_final: true, usage: None, error: Some("cancelled".into()), provider: None });
+            let _ = app.emit("llm:token", TokenEvent { handle_id: id, delta_text: String::new(), is_final: true, usage: None, error: Some("cancelled".into()), provider: None, sources: None });
             n += 1;
         }
     }

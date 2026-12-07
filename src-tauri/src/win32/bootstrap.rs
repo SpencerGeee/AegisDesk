@@ -53,6 +53,11 @@ fn configure_webview2() {
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--disable-features=CalculateNativeWinOcclusion",
+        // Keep HUD colours identical across monitors/profiles so captured composites match the
+        // screen, and stop WebView2 from writing crash dumps for a transparent child window it
+        // considers occluded.
+        "--force-color-profile=srgb",
+        "--disable-crash-reporter",
     ];
     let mut args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
     for flag in FLAGS {

@@ -1,10 +1,11 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FolderGit2, FileText, FolderPlus, ListChecks, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { api, errText } from "../../shared/ipc";
+import { api, errText, useEvent } from "../../shared/ipc";
 import { useWorkspace } from "../../shared/stores/workspace";
-import type { IndexStats, RubricCriterion, SearchHit, SearchMode } from "../../shared/types";
+import type { EmbedProgress, IndexStats, RubricCriterion, SearchHit, SearchMode } from "../../shared/types";
 import { Badge, Button, ConfirmButton, Empty, Field, inputCls, Panel, Progress } from "./ui";
+import GitHubRepoPicker, { cachedRepo } from "./GitHubRepoPicker";
 
 export default function RepoRubricIngest() {
   const { detail, progress, loadProjects, select, refreshDetail, setError, selectedId } = useWorkspace();
@@ -46,6 +47,12 @@ export default function RepoRubricIngest() {
     if (!selectedId) return;
     setBusy(true);
     try {
+      // GitHub-cloned project: pull the latest commit into the cache first.
+      const gh = cachedRepo(detail?.project.repo_path);
+      if (gh) {
+        const branch = (await api.githubRepos().catch(() => [])).find((r) => r.full_name === gh)?.default_branch ?? "main";
+        await api.githubClone(gh, branch);
+      }
       setStats(await api.projectReindex(selectedId, rubrics.length ? rubrics : undefined));
       setRubrics([]);
       await refreshDetail();
@@ -94,6 +101,7 @@ export default function RepoRubricIngest() {
             )}
           </div>
         </Panel>
+        <GitHubRepoPicker />
         {stats && (
           <Panel title="Last index run">
             <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-2 text-[12.5px] text-mute [&_dd]:text-right [&_dd]:text-zinc-100">
@@ -218,6 +226,9 @@ function RagSearch({ projectId }: { projectId: string }) {
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [took, setTook] = useState<number | null>(null);
+  const [embed, setEmbed] = useState<EmbedProgress | null>(null);
+  useEvent("embed:progress", setEmbed);
+  const building = embed && !embed.error && embed.done < embed.total;
   const run = async () => {
     const t = performance.now();
     try {
@@ -229,7 +240,15 @@ function RagSearch({ projectId }: { projectId: string }) {
     setTook(performance.now() - t);
   };
   return (
-    <Panel title="Search the repository" description="Hybrid ranking fuses BM25 keywords with vector similarity (RRF)." actions={took != null && <span className="tnum text-[11.5px] text-mute">{hits.length} hits · {Math.round(took)} ms</span>}>
+    <Panel
+      title="Search the repository"
+      description={
+        embed?.error
+          ? `Semantic index unavailable (${embed.error}). Keyword search still works.`
+          : building
+            ? `Semantic index ${embed.paused ? "paused while the overlay is live" : "building in the background"}: ${embed.done.toLocaleString()} / ${embed.total.toLocaleString()} chunks. Keyword matches work now.`
+            : "Hybrid ranking fuses BM25 keywords with vector similarity (RRF)."
+      } actions={took != null && <span className="tnum text-[11.5px] text-mute">{hits.length} hits · {Math.round(took)} ms</span>}>
       <div className="mb-4 flex gap-2">
         <input className={`${inputCls} flex-1`} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} placeholder="How is webhook idempotency handled?" />
         <select className={inputCls} value={mode} onChange={(e) => setMode(e.target.value as SearchMode)}>

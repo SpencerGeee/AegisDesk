@@ -1,16 +1,20 @@
 import { ArrowDown, ArrowUp, CheckCircle2, CircleDashed, KeyRound, Loader2, Plug, Save, Trash2, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errText } from "../../shared/ipc";
-import type { AppInfo, AppSettings, ProviderConfig } from "../../shared/types";
+import type { AppInfo, AppSettings, ProviderConfig, ZenModel } from "../../shared/types";
+import GitHubPanel from "./GitHubPanel";
 import { Badge, Button, ConfirmButton, Field, inputCls, Panel } from "./ui";
 
 const KEYS: { id: string; label: string; role: string }[] = [
+  { id: "opencode_zen", label: "OpenCode Zen", role: "LLM · free models (opencode.ai/auth)" },
   { id: "gemini", label: "Google Gemini", role: "LLM" },
   { id: "anthropic", label: "Anthropic", role: "LLM" },
   { id: "openai", label: "OpenAI", role: "LLM" },
   { id: "openrouter", label: "OpenRouter", role: "LLM" },
-  { id: "deepgram", label: "Deepgram", role: "Speech · tier 1" },
+  { id: "deepgram", label: "Deepgram", role: "Live captions · recommended (instant)" },
   { id: "groq", label: "Groq", role: "Speech · tier 2" },
+  { id: "firecrawl", label: "Firecrawl", role: "Web search + page scraping" },
+  { id: "tavily", label: "Tavily", role: "Web search · fallback" },
 ];
 
 type Msg = { tone: "ok" | "err" | "busy"; text: string };
@@ -23,6 +27,7 @@ export default function ProviderSettingsVault() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [msg, setMsg] = useState<Record<string, Msg>>({});
   const [saved, setSaved] = useState(false);
+  const [zen, setZen] = useState<ZenModel[]>([]);
   const dirty = !!settings && JSON.stringify(settings) !== savedJson;
 
   const refresh = async () => {
@@ -34,6 +39,7 @@ export default function ProviderSettingsVault() {
   };
   useEffect(() => {
     void refresh();
+    api.zenModels().then(setZen, () => {}); // offline: the field stays free text
   }, []);
 
   const note = (k: string, m: Msg | null) => setMsg((all) => {
@@ -133,6 +139,7 @@ export default function ProviderSettingsVault() {
             ))}
           </div>
         </Panel>
+        {settings && <GitHubPanel settings={settings} setSettings={setSettings} save={save} />}
         {info && (
           <Panel title="Local engines" description="Offline fallbacks used when cloud speech is unavailable.">
             <div className="flex flex-col gap-2.5 text-[12.5px]">
@@ -188,7 +195,13 @@ export default function ProviderSettingsVault() {
                       </div>
                     </div>
                     <div className="mt-3 grid grid-cols-[1fr_1.4fr] gap-2 pl-9">
-                      <input aria-label={`${p.label} model`} className={`${inputCls} font-mono !text-[12px]`} value={p.model} onChange={(e) => updateProvider(i, { model: e.target.value })} />
+                      <input
+                        aria-label={`${p.label} model`}
+                        list={p.base_url.includes("opencode.ai") ? "zen-models" : undefined}
+                        className={`${inputCls} font-mono !text-[12px]`}
+                        value={p.model}
+                        onChange={(e) => updateProvider(i, { model: e.target.value })}
+                      />
                       <input aria-label={`${p.label} base URL`} className={`${inputCls} font-mono !text-[12px]`} value={p.base_url} onChange={(e) => updateProvider(i, { base_url: e.target.value })} />
                     </div>
                     {m && m.tone !== "busy" && (
@@ -201,6 +214,11 @@ export default function ProviderSettingsVault() {
                 );
               })}
             </ol>
+            <datalist id="zen-models">
+              {zen.map((m) => (
+                <option key={m.id} value={m.id}>{`${m.name}${m.free ? " · free" : ""}`}</option>
+              ))}
+            </datalist>
           </Panel>
           <Panel title="Live walkthrough" description="Speech, screen context and HUD behaviour for the overlay." actions={saveBtn}>
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -227,6 +245,7 @@ export default function ProviderSettingsVault() {
               <div className="flex flex-col">
                 {(
                   [
+                    ["web_search", "Live web search", "Answer questions beyond the repo. Gemini and Claude search natively; other models get Firecrawl, Tavily or DuckDuckGo results. Pasted links are scraped."],
                     ["auto_answer", "Auto-answer", "Answer detected questions without a hotkey."],
                     ["ocr_enabled", "Screen OCR", "Read the foreground window locally for context."],
                     ["capture_candidate_mic", "Capture my microphone", "Transcribe your side as the candidate channel."],

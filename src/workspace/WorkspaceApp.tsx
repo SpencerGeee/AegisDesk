@@ -1,9 +1,10 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, AlertTriangle, ClipboardList, FolderGit2, KeyRound, MessagesSquare, Radio, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertTriangle, ClipboardList, FolderGit2, KeyRound, MessageSquareText, MessagesSquare, Radio, ShieldCheck, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errText, useEvent } from "../shared/ipc";
 import { useWorkspace } from "../shared/stores/workspace";
 import ArchitecturePlanner from "./components/ArchitecturePlanner";
+import AskPanel from "./components/AskPanel";
 import HardeningDiffAuditor from "./components/HardeningDiffAuditor";
 import ProviderSettingsVault from "./components/ProviderSettingsVault";
 import RepoRubricIngest from "./components/RepoRubricIngest";
@@ -13,6 +14,7 @@ import { Button, spring } from "./components/ui";
 
 const TABS = [
   { id: "ingest", label: "Repo & Rubric", icon: FolderGit2, el: RepoRubricIngest },
+  { id: "ask", label: "Ask", icon: MessageSquareText, el: AskPanel },
   { id: "plan", label: "Planner", icon: ClipboardList, el: ArchitecturePlanner },
   { id: "audit", label: "Hardening & Patches", icon: ShieldCheck, el: HardeningDiffAuditor },
   { id: "comms", label: "Review & Comms", icon: MessagesSquare, el: ReviewAndCommsStudio },
@@ -31,6 +33,9 @@ export default function WorkspaceApp() {
   useEvent("index:progress", setProgress);
   useEvent("artifacts:changed", (pid) => pid === selectedId && void refreshDetail());
   useEvent("app:error", setError);
+  useEvent("projects:changed", (pid) => {
+    void loadProjects().then(() => select(pid));
+  });
 
   const launch = async (projectId: string | null) => {
     setLaunching(true);

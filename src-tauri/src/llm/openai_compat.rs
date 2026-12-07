@@ -38,7 +38,7 @@ impl LLMProvider for OpenAiCompat {
     }
     fn supports_vision(&self, model: &str) -> bool {
         let m = model.to_lowercase();
-        ["gpt-4o", "gpt-4.1", "gpt-5", "vision", "llava", "gemini", "claude", "qwen2.5-vl", "o3", "o4"].iter().any(|k| m.contains(k))
+        ["gpt-4o", "gpt-4.1", "gpt-5", "vision", "llava", "gemini", "claude", "qwen2.5-vl", "o3", "o4", "-vl", "deepseek-v4", "mimo", "hy4"].iter().any(|k| m.contains(k))
     }
     fn supports_prompt_caching(&self, _model: &str) -> bool {
         true
@@ -56,11 +56,25 @@ impl LLMProvider for OpenAiCompat {
         if req.json_schema.is_some() {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let mut rb = self.http.post(format!("{}/chat/completions", self.base)).json(&body);
-        if let Some(k) = &self.key {
-            rb = rb.bearer_auth(k.as_str());
+        // Zen's free models all reason by default; thinking first would cost seconds of TTFT in a live call.
+        let no_think = self.base.contains("opencode.ai");
+        if no_think {
+            body["reasoning_effort"] = json!("none");
         }
-        let resp = rb.send().await?;
+        let send = |body: &Value| {
+            let mut rb = self.http.post(format!("{}/chat/completions", self.base)).json(body);
+            if let Some(k) = &self.key {
+                rb = rb.bearer_auth(k.as_str());
+            }
+            rb.send()
+        };
+        let mut resp = send(&body).await?;
+        if no_think && resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("reasoning_effort"); // model doesn't accept "none"
+            }
+            resp = send(&body).await?;
+        }
         if !resp.status().is_success() {
             return Err(read_error("openai_compat", resp).await);
         }
@@ -84,6 +98,7 @@ impl LLMProvider for OpenAiCompat {
                 cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().map(|x| x as u32),
                 output_tokens: usage["completion_tokens"].as_u64().map(|x| x as u32),
                 is_final: false,
+                ..Default::default()
             }))
         });
         Ok(Box::pin(stream))

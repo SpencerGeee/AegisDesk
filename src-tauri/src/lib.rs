@@ -56,7 +56,16 @@ async fn project_create_and_index(app: AppHandle, state: State<'_, AppState>, na
         }
     }
     let rp = repo_path.clone();
-    let pid = state.db.call(move |c| repo::create_project(c, &name, rp.as_deref())).await.cmd()?;
+    // Same repo again = re-index the existing project (hash-incremental), never a duplicate.
+    let pid = state
+        .db
+        .call(move |c| match rp.as_deref().map(|p| repo::find_by_repo(c, p)).transpose()?.flatten() {
+            Some(id) => Ok(id),
+            None => repo::create_project(c, &name, rp.as_deref()),
+        })
+        .await
+        .cmd()?;
+    let _ = app.emit("projects:changed", &pid); // sidebar shows it immediately, before indexing ends
     let stats = engine::index_project(&app, &pid, &rubric_paths).await.cmd()?;
     let project = state.db.call(move |c| repo::summary(c, &pid)).await.cmd()?;
     Ok(CreateResult { project, stats })
@@ -130,6 +139,12 @@ async fn workspace_generate_plan(app: AppHandle, state: State<'_, AppState>, pro
             let _ = app.emit("artifacts:changed", &project_id);
         }
     }))
+}
+
+#[tauri::command]
+async fn workspace_ask(app: AppHandle, state: State<'_, AppState>, project_id: Option<String>, question: String, history: Vec<engine::AskTurn>, deep: Option<bool>) -> CmdResult<String> {
+    let req = engine::ask_request(&state, project_id.as_deref(), &question, &history, deep.unwrap_or(false)).await.cmd()?;
+    Ok(state::spawn_llm_stream(&app, req, false, |_, _| {}))
 }
 
 #[tauri::command]
@@ -234,11 +249,17 @@ async fn overlay_set_stealth_opts(app: AppHandle, click_through: Option<bool>, o
 struct OverlayStatus {
     stealth: win32::stealth::StealthStatus,
     live: session::LiveStatus,
+    /// Capture-hook state: which processes were armed, which need elevation, and detour faults.
+    hook: win32::inject::HookStatus,
 }
 
 #[tauri::command]
 async fn overlay_get_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<OverlayStatus> {
-    Ok(OverlayStatus { stealth: state.stealth.lock().map(|s| s.clone()).unwrap_or_default(), live: session::status(&app).await })
+    Ok(OverlayStatus {
+        stealth: state.stealth.lock().map(|s| s.clone()).unwrap_or_default(),
+        live: session::status(&app).await,
+        hook: win32::inject::sweep(),
+    })
 }
 
 #[tauri::command]
@@ -247,9 +268,20 @@ async fn overlay_trigger_answer(app: AppHandle, trigger: String, prompt_override
         "manual_audio" => "manual_hotkey",
         "vision_shot" => "vision_shot",
         "ocr_only" => "ocr_only",
-        _ => return Err("trigger must be manual_audio|vision_shot|ocr_only".into()),
+        "typed" if prompt_override.as_deref().is_some_and(|p| !p.trim().is_empty()) => "typed",
+        _ => return Err("trigger must be manual_audio|vision_shot|ocr_only|typed (typed needs text)".into()),
     };
     session::answer(&app, t, prompt_override, None, None, None).await.cmd()
+}
+
+#[tauri::command]
+fn overlay_reset(app: AppHandle) {
+    session::on_hotkey(app, win32::hotkeys::Action::Reset);
+}
+
+#[tauri::command]
+fn overlay_set_typing(app: AppHandle, on: bool) -> CmdResult<()> {
+    session::set_typing(&app, on).cmd()
 }
 
 #[tauri::command]
@@ -287,7 +319,113 @@ async fn session_list(state: State<'_, AppState>) -> CmdResult<Vec<serde_json::V
 
 // ───────────────────────────── Auth / settings ─────────────────────────────
 
-pub const CREDENTIAL_IDS: &[&str] = &["gemini", "anthropic", "openai", "openrouter", "deepgram", "groq"];
+// ───────────────────────────── GitHub ─────────────────────────────
+use workspace::github;
+
+#[derive(Serialize)]
+struct GithubStatus {
+    login: Option<String>,
+    client_id_set: bool,
+}
+
+#[tauri::command]
+async fn github_status(state: State<'_, AppState>) -> CmdResult<GithubStatus> {
+    let login = match github::token(state.auth.as_ref()).await {
+        Ok(t) => github::user(&t).await.ok(),
+        Err(_) => None,
+    };
+    Ok(GithubStatus { login, client_id_set: !state.settings().await.github_client_id.trim().is_empty() })
+}
+
+#[tauri::command]
+async fn github_device_start(state: State<'_, AppState>) -> CmdResult<github::DeviceCode> {
+    github::device_start(&state.settings().await.github_client_id).await.cmd()
+}
+
+async fn store_github(state: &AppState, tok: zeroize::Zeroizing<String>) -> anyhow::Result<String> {
+    use llm::AuthCredentialProvider;
+    let login = github::user(&tok).await.map_err(|_| anyhow::anyhow!("GitHub rejected that token"))?;
+    state.auth.store_secret("github", &tok).await?;
+    Ok(login)
+}
+
+#[tauri::command]
+async fn github_device_wait(state: State<'_, AppState>, code: github::DeviceCode) -> CmdResult<String> {
+    let cid = state.settings().await.github_client_id;
+    let tok = github::device_wait(&cid, &code).await.cmd()?;
+    store_github(&state, tok).await.cmd()
+}
+
+#[tauri::command]
+async fn github_import_gh(state: State<'_, AppState>) -> CmdResult<String> {
+    let tok = tokio::task::spawn_blocking(github::gh_cli_token).await.map_err(|e| e.to_string())?.cmd()?;
+    store_github(&state, tok).await.cmd()
+}
+
+#[tauri::command]
+async fn github_set_token(state: State<'_, AppState>, token: String) -> CmdResult<String> {
+    store_github(&state, zeroize::Zeroizing::new(token.trim().to_string())).await.cmd()
+}
+
+#[tauri::command]
+async fn github_repos(state: State<'_, AppState>) -> CmdResult<Vec<github::GhRepo>> {
+    let tok = github::token(state.auth.as_ref()).await.cmd()?;
+    github::repos(&tok).await.cmd()
+}
+
+/// Clone (or sync) into the app's repo cache; returns the local path to index.
+#[tauri::command]
+async fn github_clone(app: AppHandle, state: State<'_, AppState>, full_name: String, branch: String) -> CmdResult<String> {
+    let tok = github::token(state.auth.as_ref()).await.cmd()?;
+    let name = full_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let last = std::sync::Mutex::new(std::time::Instant::now());
+        github::clone_or_sync(&full_name, &branch, &tok, |got, total| {
+            if let Ok(mut l) = last.lock() {
+                if l.elapsed() >= std::time::Duration::from_millis(150) || got == total {
+                    *l = std::time::Instant::now();
+                    let _ = app.emit("git:progress", serde_json::json!({"repo": name, "received": got, "total": total}));
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map(|p| p.to_string_lossy().to_string())
+    .cmd()
+}
+
+#[derive(Serialize)]
+struct ZenModel {
+    id: String,
+    name: String,
+    free: bool,
+}
+
+/// Live OpenCode Zen catalogue (public endpoint), free models first.
+#[tauri::command]
+async fn zen_models() -> CmdResult<Vec<ZenModel>> {
+    let v: serde_json::Value = async { anyhow::Ok(llm::http_client().get(format!("{}/models", llm::ZEN_BASE)).timeout(std::time::Duration::from_secs(10)).send().await?.error_for_status()?.json().await?) }
+        .await
+        .cmd()?;
+    let mut out: Vec<ZenModel> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        // Only chat-completions models work through the OpenAI-compatible client.
+        .filter(|m| m["api"].get("chat-completions").is_some() || m["api"].is_null())
+        .map(|m| ZenModel {
+            id: m["id"].as_str().unwrap_or_default().into(),
+            name: m["name"].as_str().unwrap_or_default().into(),
+            free: m["cost"]["text"]["input"]["price"].as_f64() == Some(0.0),
+        })
+        .filter(|m| !m.id.is_empty())
+        .collect();
+    out.sort_by_key(|m| !m.free);
+    Ok(out)
+}
+
+pub const CREDENTIAL_IDS: &[&str] = &["opencode_zen", "github", "gemini", "anthropic", "openai", "openrouter", "deepgram", "groq", "tavily", "firecrawl"];
 
 #[tauri::command]
 async fn vault_save_api_key(state: State<'_, AppState>, provider_id: String, secret: String) -> CmdResult<serde_json::Value> {
@@ -330,7 +468,7 @@ async fn provider_test(state: State<'_, AppState>, label: String) -> CmdResult<S
     let mut cfg = s.providers.into_iter().find(|p| p.label == label).ok_or("provider not found")?;
     cfg.enabled = true;
     let t = std::time::Instant::now();
-    let req = llm::CompletionRequest { model: String::new(), messages: vec![llm::ChatMessage::user("Reply with exactly: OK")], temperature: 0.0, max_tokens: 16, json_schema: None };
+    let req = llm::CompletionRequest { model: String::new(), messages: vec![llm::ChatMessage::user("Reply with exactly: OK")], temperature: 0.0, max_tokens: 16, json_schema: None, web_query: None };
     let mut routed = llm::route_stream(&[cfg], state.auth.as_ref(), req, false).await.cmd()?;
     let mut text = String::new();
     let mut ttft = None;
@@ -437,12 +575,25 @@ pub fn run() {
     // DPI awareness and WebView2 flags must be set before Tauri creates either window.
     win32::bootstrap::init();
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
+    // Managed on the Builder, not in setup(): config windows exist before setup runs, and their first
+    // invoke (project_list) would otherwise race the DB open ("state not managed").
+    let app_state = match AppState::new() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("AegisDesk failed to start: {e:#}");
+            std::process::exit(1);
+        }
+    };
     tauri::Builder::default()
+        .manage(app_state)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
-            app.manage(AppState::new()?);
+            // Reset any shared page left enabled by a crash: injected DLLs outlive the app and must
+            // not keep compositing a stale HUD while no session is running.
+            crate::win32::capture::reset_previous();
+            workspace::engine::kick_backfill(app.handle()); // resume vectors left unfinished by a previous run
             let open = MenuItem::with_id(app, "open", "Open Workspace", true, None::<&str>)?;
             let overlay = MenuItem::with_id(app, "overlay", "Launch Live Overlay (standalone)", true, None::<&str>)?;
             let close = MenuItem::with_id(app, "close_overlay", "Close Overlay", true, None::<&str>)?;
@@ -489,6 +640,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // The hook composites the HUD into captured frames using this rect; keep it current.
+            if window.label() == "overlay"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                )
+            {
+                session::publish_overlay_geometry(window.app_handle());
+            }
             // Closing the workspace hides it to the tray (IdleTray); quit lives in the tray menu.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "workspace" {
@@ -508,6 +668,7 @@ pub fn run() {
             rubric_update_status,
             workspace_get_diff,
             workspace_generate_plan,
+            workspace_ask,
             workspace_audit_diff,
             workspace_export_patch,
             workspace_preview_patch,
@@ -518,6 +679,16 @@ pub fn run() {
             overlay_set_stealth_opts,
             overlay_get_status,
             overlay_trigger_answer,
+            overlay_set_typing,
+            overlay_reset,
+            zen_models,
+            github_status,
+            github_device_start,
+            github_device_wait,
+            github_import_gh,
+            github_set_token,
+            github_repos,
+            github_clone,
             overlay_set_auto_answer,
             overlay_force_ocr,
             session_export_transcript,

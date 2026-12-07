@@ -16,7 +16,7 @@ impl Deepgram {
 }
 
 const URL: &str = "wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1\
-&interim_results=true&endpointing=300&smart_format=true&punctuate=true";
+&interim_results=true&endpointing=300&utterance_end_ms=1000&smart_format=true&punctuate=true";
 
 #[async_trait]
 impl SttEngine for Deepgram {
@@ -64,14 +64,18 @@ impl SttEngine for Deepgram {
                         _ => continue,
                     };
                     let v: serde_json::Value = serde_json::from_str(&text)?;
-                    if v["type"] != "Results" { continue; }
+                    // UtteranceEnd fires on word-gap even when noise keeps endpointing from ever
+                    // sending speech_final, so a pending turn is never stuck un-finalised.
+                    let utterance_end = v["type"] == "UtteranceEnd";
+                    if !utterance_end && v["type"] != "Results" { continue; }
                     let alt = &v["channel"]["alternatives"][0];
                     let piece = alt["transcript"].as_str().unwrap_or_default();
-                    let is_final = v["is_final"].as_bool().unwrap_or(false);
-                    let speech_final = v["speech_final"].as_bool().unwrap_or(false);
+                    let is_final = utterance_end || v["is_final"].as_bool().unwrap_or(false);
+                    let speech_final = utterance_end || v["speech_final"].as_bool().unwrap_or(false);
                     let joined = |a: &str, b: &str| if a.is_empty() { b.to_string() } else if b.is_empty() { a.to_string() } else { format!("{a} {b}") };
                     if is_final { committed = joined(&committed, piece); }
                     let emit_final = speech_final && !committed.is_empty();
+                    if utterance_end && !emit_final { continue; }
                     let text = if is_final { committed.clone() } else { joined(&committed, piece) };
                     if text.is_empty() { continue; }
                     out.send(TranscriptDelta {

@@ -1,0 +1,38 @@
+[package]
+name = "aegisdesk-hook"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "User-mode capture interposer for the AegisDesk overlay (BitBlt/StretchBlt/PrintWindow/DXGI)"
+license = "MIT"
+
+# Standalone workspace: this crate is never part of the `src-tauri` package build,
+# so an ordinary `cargo check` there cannot be broken by hook code or MinHook.
+[workspace]
+
+[lib]
+name = "aegisdesk_hook"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1

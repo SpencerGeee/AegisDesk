@@ -22,10 +22,6 @@ interview call unless the ask box is actually being used.
 
 **Not protected against**
 
-- Legacy `BitBlt` / `PrintWindow` capture (ShareX in BitBlt mode, older OBS
-  DXGI capture, some remote-support tools). DWM does not honour display
-  affinity for these paths. A hook DLL would be required; that is not in this
-  PR and the matrix below records the expected visible result.
 - Kernel-mode or hypervisor-level capture, hardware capture cards, a camera
   pointed at the monitor, or a second device.
 - Screen readers / accessibility APIs that enumerate all top-level windows.
@@ -34,6 +30,12 @@ interview call unless the ask box is actually being used.
   this is not a security boundary.
 - Detection of the application by endpoint agents that inspect process names,
   loaded modules, or window styles.
+
+Legacy `BitBlt` / `StretchBlt` / `PrintWindow` and DXGI Desktop Duplication do
+not reliably honour display affinity. The user-mode capture hook
+([`docs/HOOK.md`](HOOK.md)) makes those captures show the HUD where the screen
+shows it instead of a black hole, and the matrix below records that as the
+expected result. It is not a driver and does not extend the boundary above.
 
 Capture exclusion is privacy hardening for a local HUD, not a promise of
 invisibility. Use the overlay only where the meeting/interview rules permit
@@ -52,13 +54,16 @@ and record the result for each row.
 | Microsoft Teams screen share | WGC | Overlay absent |
 | Google Meet screen share | WGC | Overlay absent |
 | OBS Game Capture | WGC | Overlay absent |
-| OBS Window/Display Capture | legacy DXGI | Overlay **present** (known limitation) |
-| ShareX screen capture | BitBlt | Overlay **present** (known limitation) |
-| `PrintWindow` harness | GDI | Overlay **present** (known limitation) |
+| OBS Window/Display Capture | legacy DXGI | Overlay **present**, composited by the hook |
+| ShareX screen capture | BitBlt | Overlay **present**, composited by the hook |
+| `PrintWindow` harness | GDI | Overlay **present**, composited by the hook |
 | Windows Game Bar recording | WGC | Overlay absent |
 
-The three "present" rows are the acceptance boundary for this PR. Do not mark
-the branch failed for those unless the WGC rows regress.
+The three "present" rows require `aegisdesk_hook.dll` to be staged (see
+[`docs/HOOK.md`](HOOK.md)). Without it they fall back to the previous
+driver-dependent behaviour, and the HUD pill is amber. The WGC rows must stay
+absent whether or not the hook is loaded; if one regresses, treat it as a stealth
+failure, not a hook failure.
 
 ## What changed
 
@@ -93,21 +98,43 @@ the branch failed for those unless the WGC rows regress.
   combination.
 - OCR period is jittered across 2.7–3.3 s instead of a fixed 3.000 s pulse.
 
+### Capture hook (`capture.rs`, `hud_capture.rs`, `inject.rs`, `capture-hook/`)
+
+- `hud_capture.rs` renders the HUD with WebView2 `CapturePreview` (unaffected by
+  display affinity), decodes the PNG and publishes straight-BGRA pixels into a
+  double-buffered seqlock page (`Local\AegisDesk.Capture.v2`). The overlay keeps
+  `WDA_EXCLUDEFROMCAPTURE` for its whole lifetime; affinity is never cleared.
+- `capture.rs` publishes the overlay's physical client rect and the enable flag;
+  the page exists before the first show and survives teardown, so DLLs already
+  loaded in other processes never read a dead mapping.
+- `inject.rs` sweeps every 2.4–3.6 s, injects `aegisdesk_hook.dll` into visible
+  browsers/recorders by image name, and reports pids, elevation skips and faults.
+- The DLL detours `BitBlt`, `StretchBlt`, `PrintWindow`, `DuplicateOutput` and
+  `AcquireNextFrame`, then composites the published HUD into the captured frame
+  (clipped and scaled), never onto a screen DC.
+- Hooks stay installed and idle after close (`enabled = 0`); the HUD pill is
+  green/amber/red from `hook` in `overlay_get_status`.
+- Full design, build steps and limits: [`docs/HOOK.md`](HOOK.md).
+
 ## Acceptance gates
 
 | Gate | Pass condition |
 |---|---|
 | Snipping Tool / `getDisplayMedia` / OBS WGC | Overlay absent from the capture |
-| OBS legacy DXGI / ShareX BitBlt / `PrintWindow` | Overlay visible; recorded as known limitation |
+| OBS legacy DXGI / ShareX BitBlt / `PrintWindow` | HUD present at the on-screen position, clipped correctly, no tearing; hook pill green |
+| Hook DLL absent | Hook pill amber; legacy rows fall back to driver-dependent behaviour; WGC rows unchanged |
+| Elevated recorder | Pill amber with a relaunch-as-admin message; no silent success |
 | 125% scaling → unplug the monitor → lock/unlock | Affinity re-asserts within 200 ms on the WinEvent path and within 700 ms at worst; `dwm_recovery_count` increments |
 | Click the overlay with click-through off | The browser/call window keeps foreground focus and its toolbar does not blur |
 | Ask box focused, then dismissed | HUD takes focus only while typing; focus returns to the previous app |
 | 30 min idle | Display stays awake and affinity never drops |
-| Close and relaunch the overlay | No stacked subclass, hooks are re-installed, affinity verified before first show |
+| Close and relaunch the overlay | No stacked subclass; a second launch reuses idle detours; affinity verified before first show; `enabled = 0` after close |
 
 ## Operator rules
 
-1. Start a live session, confirm the HUD badge shows capture exclusion, then
+1. Build the hook once per machine:
+   `powershell -ExecutionPolicy Bypass -File scripts/build-hook.ps1`.
+   Start a live session, confirm the HUD badge shows capture exclusion, then
    join/share. Do not share before the badge is green.
 2. `Ctrl+Shift+H` is the panic hide. Re-showing re-verifies affinity before the
    HUD is painted; if verification fails and `safety_autohide` is on, the HUD
@@ -118,7 +145,11 @@ the branch failed for those unless the WGC rows regress.
    the watchdog can recover from every DWM state.
 5. On a multi-monitor or docking change, give the HUD a moment and confirm the
    badge. The reconciler usually recovers in under a second.
-6. `AEGISDESK_DISPLAY_NAME` changes only the tray tooltip; it is not a
+6. Check the hook dot next to the panic control: green means legacy capture will
+   show the HUD; amber means the DLL is not staged or a recorder is elevated;
+   red means a detour faulted. Amber/red is not a stealth failure for WGC, but
+   legacy recorders will not composite.
+7. `AEGISDESK_DISPLAY_NAME` changes only the tray tooltip; it is not a
    tamper-proof disguise.
-7. Treat the legacy-capture rows as a known gap. Do not represent this build as
-   invisible to every recorder.
+8. Treat the legacy-capture rows as parity, not invisibility. Do not represent
+   this build as invisible to every recorder.

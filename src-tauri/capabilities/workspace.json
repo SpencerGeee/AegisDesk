@@ -3,5 +3,5 @@
   "identifier": "workspace",
   "description": "Least-privilege permissions for Mode A workspace window",
   "windows": ["workspace"],
-  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save", "shell:allow-open"]
 }

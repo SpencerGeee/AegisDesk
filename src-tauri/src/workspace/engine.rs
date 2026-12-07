@@ -6,6 +6,7 @@ use crate::llm::{ChatMessage, CompletionRequest};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,63 +79,59 @@ pub async fn index_project(app: &AppHandle, project_id: &str, rubric_paths: &[St
             .call({ let pid = pid.clone(); move |c| { for p in &removed { repo::delete_chunks_where(c, &pid, Some(p), None)?; } Ok(()) } })
             .await?;
 
-        // Changed files → chunk
-        let total = files.len();
-        let mut pending: Vec<(String, String, Vec<NewChunk>)> = vec![];
-        for (i, f) in files.iter().enumerate() {
-            let path = rel(&root, f);
-            if ast_chunker::skip_file(&path) {
-                continue;
+        // Changed files → read + hash + AST-chunk in one blocking pass (no per-file await/DB round trips).
+        let known = state.db.call({ let pid = pid.clone(); move |c| repo::file_hashes(c, &pid) }).await?;
+        let mut pending: Vec<(String, String, Vec<NewChunk>)> = tokio::task::spawn_blocking({
+            let (app, pid, root) = (app.clone(), pid.clone(), root.clone());
+            move || {
+                let total = files.len();
+                let mut out = vec![];
+                for (i, f) in files.iter().enumerate() {
+                    let path = rel(&root, f);
+                    if i % 50 == 0 {
+                        progress(&app, &pid, "chunk", i, total, format!("Chunking {path}"));
+                    }
+                    if ast_chunker::skip_file(&path) {
+                        continue;
+                    }
+                    let Some(text) = git_reader::read_text(f) else { continue };
+                    let sha = ast_chunker::sha256_hex(&text);
+                    if known.get(&path) == Some(&sha) {
+                        continue;
+                    }
+                    let chunks = ast_chunker::chunk_file(&path, &text);
+                    out.push((path, sha, chunks));
+                }
+                out
             }
-            let Some(text) = git_reader::read_text(f) else { continue };
-            let sha = ast_chunker::sha256_hex(&text);
-            let known = state.db.call({ let (pid, path) = (pid.clone(), path.clone()); move |c| repo::file_hash(c, &pid, &path) }).await?;
-            if known.as_deref() == Some(sha.as_str()) {
-                continue;
-            }
-            let chunks = tokio::task::spawn_blocking({ let (p, t) = (path.clone(), text); move || ast_chunker::chunk_file(&p, &t) }).await?;
-            pending.push((path, sha, chunks));
-            if i % 25 == 0 {
-                progress(app, &pid, "chunk", i, total, format!("AST chunking {}", rel(&root, f)));
-            }
-        }
+        })
+        .await?;
         stats.files_changed = pending.len();
 
-        // Embed + persist in batches
-        let all: usize = pending.iter().map(|p| p.2.len()).sum();
-        let mut done = 0;
-        let mut embedded_any = true;
-        for (path, sha, chunks) in pending {
-            let texts: Vec<String> = chunks.iter().map(|c| format!("{} {}\n{}", c.file_path, c.symbol_name.clone().unwrap_or_default(), c.content)).collect();
-            let emb = if embedded_any && !texts.is_empty() {
-                let e = state.embedder.clone();
-                match tokio::task::spawn_blocking(move || e.embed(&texts)).await? {
-                    Ok(v) => v,
-                    Err(err) => {
-                        embedded_any = false;
-                        progress(app, &pid, "embed", done, all, format!("Embeddings unavailable ({err}); continuing BM25-only"));
-                        vec![]
-                    }
-                }
-            } else {
-                vec![]
-            };
-            done += chunks.len();
-            stats.chunks_written += chunks.len();
+        // Persist (BM25-searchable immediately); vectors are filled in by the background backfill.
+        let total = pending.len();
+        while !pending.is_empty() {
+            let batch: Vec<_> = pending.drain(..pending.len().min(100)).collect();
+            stats.chunks_written += batch.iter().map(|p| p.2.len()).sum::<usize>();
             state
                 .db
                 .call({
                     let pid = pid.clone();
                     move |c| {
-                        repo::delete_chunks_where(c, &pid, Some(&path), None)?;
-                        repo::insert_chunks(c, &pid, &chunks, &emb)?;
-                        repo::record_file(c, &pid, &path, &sha)
+                        let tx = c.transaction()?;
+                        for (path, sha, chunks) in &batch {
+                            repo::delete_chunks_where(&tx, &pid, Some(path), None)?;
+                            repo::insert_chunks(&tx, &pid, chunks, &[])?;
+                            repo::record_file(&tx, &pid, path, sha)?;
+                        }
+                        tx.commit()?;
+                        Ok(())
                     }
                 })
                 .await?;
-            progress(app, &pid, "embed", done, all, "Embedding + indexing chunks");
+            progress(app, &pid, "write", total - pending.len(), total, "Writing search index");
         }
-        stats.embedded = embedded_any;
+        stats.embedded = true;
 
         // Commits (always refreshed)
         stats.commits = commits.len();
@@ -158,16 +155,9 @@ pub async fn index_project(app: &AppHandle, project_id: &str, rubric_paths: &[St
                 }
             })
             .collect();
-        let cemb = if embedded_any && !commit_chunks.is_empty() {
-            let e = state.embedder.clone();
-            let texts: Vec<String> = commit_chunks.iter().map(|c| c.content.clone()).collect();
-            tokio::task::spawn_blocking(move || e.embed(&texts)).await?.unwrap_or_default()
-        } else {
-            vec![]
-        };
         state
             .db
-            .call({ let pid = pid.clone(); move |c| { repo::delete_chunks_where(c, &pid, None, Some("commit"))?; repo::insert_chunks(c, &pid, &commit_chunks, &cemb) } })
+            .call({ let pid = pid.clone(); move |c| { let tx = c.transaction()?; repo::delete_chunks_where(&tx, &pid, None, Some("commit"))?; repo::insert_chunks(&tx, &pid, &commit_chunks, &[])?; tx.commit()?; Ok(()) } })
             .await?;
     }
 
@@ -180,11 +170,6 @@ pub async fn index_project(app: &AppHandle, project_id: &str, rubric_paths: &[St
         let drafts = extract_criteria(app, &filename, &text).await;
         stats.criteria += drafts.len();
         let rchunks = ast_chunker::window_chunks(&format!("rubric:{filename}"), &text, "rubric");
-        let remb = {
-            let e = state.embedder.clone();
-            let texts: Vec<String> = rchunks.iter().map(|c| c.content.clone()).collect();
-            tokio::task::spawn_blocking(move || e.embed(&texts)).await?.unwrap_or_default()
-        };
         state
             .db
             .call({
@@ -192,7 +177,7 @@ pub async fn index_project(app: &AppHandle, project_id: &str, rubric_paths: &[St
                 move |c| {
                     c.execute("DELETE FROM rubric_criteria WHERE project_id=?1 AND source_filename=?2", rusqlite::params![pid, filename])?;
                     repo::delete_chunks_where(c, &pid, Some(&format!("rubric:{filename}")), None)?;
-                    repo::insert_chunks(c, &pid, &rchunks, &remb)?;
+                    repo::insert_chunks(c, &pid, &rchunks, &[])?;
                     for (n, d) in drafts.into_iter().enumerate() {
                         repo::insert_criterion(c, &RubricCriterion {
                             id: format!("R{}-{}", n + 1, &crate::db::new_id()[30..]),
@@ -213,7 +198,64 @@ pub async fn index_project(app: &AppHandle, project_id: &str, rubric_paths: &[St
     }
     stats.elapsed_ms = t0.elapsed().as_millis();
     progress(app, &pid, "done", 1, 1, format!("Indexed {} chunks in {} ms", stats.chunks_written, stats.elapsed_ms));
+    kick_backfill(app);
     Ok(stats)
+}
+
+static BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
+static BACKFILL_DIRTY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbedProgress {
+    pub done: usize,
+    pub total: usize,
+    pub paused: bool,
+    pub error: Option<String>,
+}
+
+/// Start (or re-arm) the single background task that embeds every chunk lacking a vector. Search works on BM25
+/// meanwhile and picks up vectors as they land. Called after indexing and once at startup (resumes interrupted runs).
+pub fn kick_backfill(app: &AppHandle) {
+    BACKFILL_DIRTY.store(true, Ordering::SeqCst);
+    if BACKFILL_RUNNING.swap(true, Ordering::SeqCst) {
+        return; // running task rescans when it finishes its queue
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = backfill(&app).await {
+            let _ = app.emit("embed:progress", EmbedProgress { done: 0, total: 0, paused: false, error: Some(format!("{e:#}")) });
+        }
+        BACKFILL_RUNNING.store(false, Ordering::SeqCst);
+        if BACKFILL_DIRTY.load(Ordering::SeqCst) {
+            kick_backfill(&app);
+        }
+    });
+}
+
+async fn backfill(app: &AppHandle) -> anyhow::Result<()> {
+    let state = app.state::<AppState>();
+    while BACKFILL_DIRTY.swap(false, Ordering::SeqCst) {
+        let todo = state.db.call(|c| repo::unembedded_rowids(c)).await?;
+        let total = todo.len();
+        for (n, ids) in todo.chunks(32).enumerate() {
+            // Live overlay owns the CPU: never compete with STT / answer latency.
+            while state.live.try_lock().map(|g| g.is_some()).unwrap_or(true) {
+                let _ = app.emit("embed:progress", EmbedProgress { done: n * 32, total, paused: true, error: None });
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            let ids = ids.to_vec();
+            let rows = state.db.call(move |c| repo::chunk_embed_texts(c, &ids)).await?;
+            if rows.is_empty() {
+                continue;
+            }
+            let texts: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
+            let e = state.embedder.clone();
+            let embs = tokio::task::spawn_blocking(move || e.embed(&texts)).await??;
+            state.db.call(move |c| repo::insert_vectors(c, &rows, &embs)).await?;
+            let _ = app.emit("embed:progress", EmbedProgress { done: ((n + 1) * 32).min(total), total, paused: false, error: None });
+        }
+    }
+    Ok(())
 }
 
 const CRITERIA_PROMPT: &str = "Decompose this engineering assessment rubric into atomic, independently verifiable criteria. \
@@ -233,6 +275,7 @@ pub async fn extract_criteria(app: &AppHandle, filename: &str, text: &str) -> Ve
         temperature: 0.1,
         max_tokens: 4096,
         json_schema: Some(serde_json::json!({"type": "object"})),
+        web_query: None,
     };
     match crate::llm::complete_typed::<Out>(&chain, state.auth.as_ref(), req).await {
         Ok(o) if !o.criteria.is_empty() => o.criteria,
@@ -258,6 +301,35 @@ pub async fn retrieve(state: &AppState, project_id: &str, query: &str, top_k: us
     let (pid, q) = (project_id.to_string(), query.to_string());
     let hits = state.db.call(move |c| hybrid_rag::search(c, &pid, &q, emb.as_deref(), SearchMode::Hybrid, top_k)).await?;
     Ok((hits, embed_ms, t1.elapsed().as_secs_f64() * 1000.0))
+}
+
+const ASK_PROMPT: &str = "You are a senior engineer answering questions about the user's project and anything beyond it. Use the retrieved project code for project-specific answers and cite it as `path:line`; never invent project details. For anything outside the repo (languages, libraries, APIs, versions, best practices, news) use live web search results and your own knowledge, citing sources as [n] or by site name. Lead with the direct answer, then specifics. Markdown.";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Free-form Q&A: repo RAG (when a project is open) + live web search + the last few turns for follow-ups.
+pub async fn ask_request(state: &AppState, project_id: Option<&str>, question: &str, history: &[AskTurn], deep: bool) -> anyhow::Result<CompletionRequest> {
+    let hits = match project_id {
+        Some(pid) => retrieve(state, pid, question, 8).await.map(|r| r.0).unwrap_or_default(),
+        None => vec![],
+    };
+    let mut messages = vec![ChatMessage::system(ASK_PROMPT, true)];
+    for t in history.iter().rev().take(4).rev() {
+        messages.push(ChatMessage::user(t.question.clone()));
+        messages.push(ChatMessage { role: "assistant".into(), content: truncate(&t.answer, 4000).into(), cache_control: false, attachments: vec![] });
+    }
+    let ctx = if hits.is_empty() { "(none)".to_string() } else { format_hits(&hits, 24_000) };
+    messages.push(ChatMessage::user(format!("## Retrieved project code
+{ctx}
+
+## Question
+{question}")));
+    let web_query = state.settings().await.web_search.then(|| crate::llm::web::WebQuery::from_question(question, deep));
+    Ok(CompletionRequest { model: String::new(), messages, temperature: 0.2, max_tokens: 2048, json_schema: None, web_query })
 }
 
 pub fn format_hits(hits: &[SearchHit], max_chars: usize) -> String {
@@ -308,6 +380,7 @@ pub async fn plan_request(state: &AppState, project_id: &str, focus: &[String]) 
         temperature: 0.2,
         max_tokens: 4096,
         json_schema: None,
+        web_query: None,
     })
 }
 
@@ -383,6 +456,7 @@ pub async fn audit_diff(app: &AppHandle, project_id: &str, mode: git_reader::Dif
         temperature: 0.1,
         max_tokens: 8192,
         json_schema: Some(serde_json::json!({"type": "object"})),
+        web_query: None,
     };
     let mut report: AuditReport = crate::llm::complete_typed(&chain, state.auth.as_ref(), req).await?;
     report.diff_text = diff_text;
@@ -475,7 +549,7 @@ pub async fn review_or_email_request(state: &AppState, project_id: &str, kind: &
             format!("## Diff\n```diff\n{}\n```\n\n## Surrounding code\n{}", truncate(input_diff, 60_000), format_hits(&hits, 20_000)),
         )
     };
-    Ok(CompletionRequest { model: String::new(), messages: vec![ChatMessage::system(system, true), ChatMessage::user(user)], temperature: 0.3, max_tokens: 4096, json_schema: None })
+    Ok(CompletionRequest { model: String::new(), messages: vec![ChatMessage::system(system, true), ChatMessage::user(user)], temperature: 0.3, max_tokens: 4096, json_schema: None, web_query: None })
 }
 
 /// Freeze the Architectural Brief (rubric checklist, key commits, trade-offs, top symbols) for prompt-cached Mode B.

@@ -66,6 +66,15 @@ image = { version = "0.25", default-features = false, features = ["webp", "png"]
 whisper-rs = { version = "0.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# WebView2 CapturePreview, used to publish HUD pixels without clearing display affinity.  The Tauri
+# controller returns webview2-com 0.39 interfaces, which are built on windows 0.62; the app's other
+# Win32 calls stay on windows 0.58.
+webview2-com = "0.39"
+win62 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+] }
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",
@@ -84,6 +93,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",              # capture-hook shared page
+    "Win32_System_LibraryLoader",      # GetProcAddress for LoadLibraryW injection
+    "Win32_System_Diagnostics_ToolHelp", # process snapshot for the hook sweeper
+    "Win32_System_Diagnostics_Debug",  # WriteProcessMemory
     "Win32_Security",
     "Win32_Security_Credentials",
     "Media_Ocr",

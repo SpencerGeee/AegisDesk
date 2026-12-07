@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod openai_compat;
+pub mod web;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -93,6 +94,9 @@ pub struct CompletionRequest {
     pub temperature: f32,
     pub max_tokens: u32,
     pub json_schema: Option<serde_json::Value>,
+    /// Live web search query; None = repo/model knowledge only. Ignored for JSON requests.
+    #[serde(default)]
+    pub web_query: Option<web::WebQuery>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -102,6 +106,9 @@ pub struct StreamChunk {
     pub cached_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub is_final: bool,
+    /// Web pages the answer was grounded on (native grounding or injected search).
+    #[serde(default)]
+    pub sources: Vec<web::WebSource>,
 }
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = anyhow::Result<StreamChunk>> + Send>>;
@@ -155,13 +162,35 @@ pub async fn read_error(provider: &str, resp: reqwest::Response) -> anyhow::Erro
     HttpError { provider: provider.into(), status, retry_after_ms, body: body.chars().take(500).collect() }.into()
 }
 
+/// One process-wide client (clones share the pool): every answer reuses a warm TCP+TLS+HTTP/2 connection instead
+/// of paying a fresh handshake (~100-400 ms on a slow machine). HTTP/2 pings keep idle connections alive.
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_keepalive(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_default()
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(300))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_while_idle(true)
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+/// Open (or refresh) pooled connections to the first enabled providers so the next answer skips DNS/TCP/TLS.
+/// Unauthenticated GET of the API root: the status is irrelevant, only the live connection matters.
+pub async fn prewarm(chain: &[ProviderConfig]) {
+    let http = http_client();
+    let hits = chain.iter().filter(|c| c.enabled).take(2).map(|c| {
+        let req = http.get(&c.base_url).timeout(Duration::from_secs(5)).send();
+        async move {
+            let _ = req.await;
+        }
+    });
+    futures::future::join_all(hits).await;
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,6 +212,41 @@ pub struct ProviderConfig {
     pub enabled: bool,
 }
 
+pub const ZEN_BASE: &str = "https://opencode.ai/zen/v1";
+
+/// OpenCode Zen: OpenAI-compatible gateway with free models (list changes; Settings fetches it live).
+pub fn zen() -> ProviderConfig {
+    ProviderConfig {
+        label: "OpenCode Zen".into(),
+        kind: ProviderKind::OpenaiCompat,
+        base_url: ZEN_BASE.into(),
+        model: "deepseek-v4.1-flash-free".into(),
+        credential_id: Some("opencode_zen".into()),
+        enabled: true,
+    }
+}
+
+/// Providers that hit a quota/rate limit are skipped until this instant, so a dead free tier
+/// costs one fast failure instead of retry sleeps on every answer.
+static COOLDOWN: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn cooling(label: &str) -> bool {
+    COOLDOWN.lock().map(|c| c.iter().any(|(l, until)| l == label && *until > std::time::Instant::now())).unwrap_or(false)
+}
+
+fn cool(label: &str, secs: u64) {
+    if let Ok(mut c) = COOLDOWN.lock() {
+        c.retain(|(l, _)| l != label);
+        c.push((label.into(), std::time::Instant::now() + Duration::from_secs(secs)));
+    }
+}
+
+/// Labels currently skipped for quota, for the UI.
+pub fn cooling_labels() -> Vec<String> {
+    let now = std::time::Instant::now();
+    COOLDOWN.lock().map(|c| c.iter().filter(|(_, u)| *u > now).map(|(l, _)| l.clone()).collect()).unwrap_or_default()
+}
+
 pub fn default_providers() -> Vec<ProviderConfig> {
     let p = |label: &str, kind, base: &str, model: &str, cred: Option<&str>, enabled| ProviderConfig {
         label: label.into(),
@@ -193,6 +257,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
         enabled,
     };
     vec![
+        zen(),
         p("Gemini", ProviderKind::Gemini, "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", Some("gemini"), true),
         p("Anthropic", ProviderKind::Anthropic, "https://api.anthropic.com/v1", "claude-haiku-5-5", Some("anthropic"), true),
         p("OpenAI", ProviderKind::OpenaiCompat, "https://api.openai.com/v1", "gpt-4o-mini", Some("openai"), true),
@@ -234,7 +299,19 @@ pub struct RoutedStream {
 /// then move to the next enabled provider. Failover happens before the first token only.
 pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, mut req: CompletionRequest, need_vision: bool) -> anyhow::Result<RoutedStream> {
     let mut errors = vec![];
-    for cfg in chain.iter().filter(|c| c.enabled) {
+    if req.json_schema.is_some() {
+        req.web_query = None;
+    }
+    let mut injected: Option<(String, Vec<web::WebSource>)> = None; // fetched once, reused across failover
+    // Pasted URLs, or deep mode with a page-content backend (Firecrawl/Tavily) -> inject for every provider.
+    let inject_all = match &req.web_query {
+        Some(w) => !w.urls.is_empty() || (w.deep && web::has_premium(auth).await),
+        None => false,
+    };
+    // Cooling providers go last instead of first: still a chance if everything else is down.
+    let enabled: Vec<&ProviderConfig> = chain.iter().filter(|c| c.enabled).collect();
+    let ordered = enabled.iter().filter(|c| !cooling(&c.label)).chain(enabled.iter().filter(|c| cooling(&c.label)));
+    for cfg in ordered.copied() {
         let provider = match build_provider(cfg, auth).await {
             Ok(p) => p,
             Err(e) => {
@@ -247,10 +324,41 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
             continue;
         }
         req.model = cfg.model.clone();
+        // Otherwise Gemini/Anthropic ground natively (model decides); OpenAI-compatible providers get results injected.
+        let mut call = req.clone();
+        let mut sources = vec![];
+        if let Some(q) = req.web_query.as_ref().filter(|_| inject_all || cfg.kind == ProviderKind::OpenaiCompat) {
+            if injected.is_none() {
+                let rs = web::gather(auth, q, 5).await;
+                injected = Some((if rs.is_empty() { String::new() } else { web::format_results(&rs) }, web::sources(&rs)));
+            }
+            if let Some((text, srcs)) = &injected {
+                if let Some(last) = call.messages.iter_mut().rev().find(|m| m.role == "user") {
+                    last.content.push_str(text);
+                }
+                sources = srcs.clone();
+            }
+            call.web_query = None;
+        }
         for (attempt, backoff) in [200u64, 600, 0].iter().enumerate() {
-            match provider.stream_completion(req.clone()).await {
-                Ok(stream) => return Ok(RoutedStream { provider_label: cfg.label.clone(), model: cfg.model.clone(), stream }),
+            match provider.stream_completion(call.clone()).await {
+                Ok(stream) => {
+                    let stream: TokenStream = if sources.is_empty() {
+                        stream
+                    } else {
+                        let first = StreamChunk { sources, ..Default::default() };
+                        Box::pin(futures::stream::once(async move { Ok(first) }).chain(stream))
+                    };
+                    return Ok(RoutedStream { provider_label: cfg.label.clone(), model: cfg.model.clone(), stream });
+                }
                 Err(e) => {
+                    // 429 = quota/rate limit: retrying the same provider just adds seconds. Bench it, move on now.
+                    if let Some(h) = e.downcast_ref::<HttpError>().filter(|h| h.status == 429) {
+                        let quota = ["quota", "exhaust", "limit reached", "freeusagelimit", "insufficient"].iter().any(|k| h.body.to_lowercase().contains(k));
+                        cool(&cfg.label, if quota { 600 } else { 60 });
+                        errors.push(format!("{}: {}", cfg.label, if quota { "quota exhausted" } else { "rate limited" }));
+                        break;
+                    }
                     let retry = retryable(&e) && attempt < 2;
                     let wait = e.downcast_ref::<HttpError>().and_then(|h| h.retry_after_ms).unwrap_or(*backoff).min(5_000);
                     errors.push(format!("{}: {e}", cfg.label));

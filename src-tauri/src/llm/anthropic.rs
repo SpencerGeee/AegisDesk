@@ -61,14 +61,20 @@ impl LLMProvider for Anthropic {
         if !system.is_empty() {
             body["system"] = json!(system);
         }
-        let resp = self
-            .http
-            .post(format!("{}/messages", self.base))
-            .header("x-api-key", self.key.as_str())
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await?;
+        if req.web_query.is_some() && req.json_schema.is_none() {
+            body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]);
+        }
+        let url = format!("{}/messages", self.base);
+        let send = |b: &Value| {
+            self.http.post(&url).header("x-api-key", self.key.as_str()).header("anthropic-version", "2023-06-01").json(b).send()
+        };
+        let mut resp = send(&body).await?;
+        if resp.status() == 400 && body.get("tools").is_some() {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("tools"); // web search not enabled for this org/model
+            }
+            resp = send(&body).await?;
+        }
         if !resp.status().is_success() {
             return Err(read_error("anthropic", resp).await);
         }
@@ -84,6 +90,14 @@ impl LLMProvider for Anthropic {
                     let cached = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                     let input = u["input_tokens"].as_u64().unwrap_or(0) + cached + u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
                     Some(Ok(StreamChunk { input_tokens: Some(input as u32), cached_tokens: Some(cached as u32), ..Default::default() }))
+                }
+                "content_block_start" if v["content_block"]["type"] == "web_search_tool_result" => {
+                    let sources = v["content_block"]["content"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|r| Some(web::WebSource { title: r["title"].as_str()?.into(), url: r["url"].as_str()?.into() }))
+                        .collect();
+                    Some(Ok(StreamChunk { sources, ..Default::default() }))
                 }
                 "content_block_delta" => Some(Ok(StreamChunk { delta_text: v["delta"]["text"].as_str()?.to_string(), ..Default::default() })),
                 "message_delta" => Some(Ok(StreamChunk { output_tokens: v["usage"]["output_tokens"].as_u64().map(|x| x as u32), ..Default::default() })),
