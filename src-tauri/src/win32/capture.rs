@@ -286,6 +286,11 @@ pub fn reset_previous() {
         if !view.Value.is_null() {
             let frame = view.Value as *mut CaptureFrame;
             if (*frame).magic == MAGIC {
+                // A crash inside `update` can leave `seq` odd, so every DLL snapshot spins out and
+                // fails.  Clear the header inside a fresh seqlock cycle so readers see a consistent,
+                // disabled page.
+                let seq = (*frame).seq.wrapping_add(1);
+                (*frame).seq = seq | 1;
                 // Stop compositing before clearing the geometry the DLL would use.
                 (*frame).enabled = 0;
                 (*frame).frame_len = 0;
@@ -294,6 +299,7 @@ pub fn reset_previous() {
                 (*frame).y = 0;
                 (*frame).w = 0;
                 (*frame).h = 0;
+                (*frame).seq = (seq | 1).wrapping_add(1);
             }
             let _ = UnmapViewOfFile(view);
         }
