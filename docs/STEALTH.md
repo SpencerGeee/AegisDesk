@@ -149,7 +149,7 @@ failure, not a hook failure.
    show the HUD; amber means the DLL is not staged or a recorder is elevated;
    red means a detour faulted. Amber/red is not a stealth failure for WGC, but
    legacy recorders will not composite.
-7. `AEGISDESK_DISPLAY_NAME` changes only the tray tooltip; it is not a
-   tamper-proof disguise.
+7. `AEGISDESK_DISPLAY_NAME` changes the tray tooltip and runtime workspace
+   window title; it is not a tamper-proof disguise.
 8. Treat the legacy-capture rows as parity, not invisibility. Do not represent
    this build as invisible to every recorder.

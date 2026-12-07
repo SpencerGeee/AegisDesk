@@ -593,6 +593,9 @@ pub fn run() {
             // Reset any shared page left enabled by a crash: injected DLLs outlive the app and must
             // not keep compositing a stale HUD while no session is running.
             crate::win32::capture::reset_previous();
+            if let Some(w) = app.get_webview_window("workspace") {
+                let _ = w.set_title(&format!("{} — Workspace", win32::bootstrap::display_name()));
+            }
             workspace::engine::kick_backfill(app.handle()); // resume vectors left unfinished by a previous run
             let open = MenuItem::with_id(app, "open", "Open Workspace", true, None::<&str>)?;
             let overlay = MenuItem::with_id(app, "overlay", "Launch Live Overlay (standalone)", true, None::<&str>)?;

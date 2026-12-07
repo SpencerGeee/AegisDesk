@@ -68,6 +68,7 @@ export interface EventMap {
   "llm:token": T.TokenEvent;
   "stt:transcript": T.TranscriptDelta;
   "stealth:status": T.StealthStatus;
+  "hook:status": T.HookStatus;
   "telemetry:span": T.TelemetryEvent;
   "session:status": T.LiveStatus;
   "screen:context": T.ScreenContext;

@@ -19,6 +19,16 @@ and attach it to the stealth PR.
 - A browser with `getDisplayMedia()` (Chrome or Edge).
 - Windows Snipping Tool and Game Bar available.
 
+## Hook verification (run before the matrix)
+
+1. Build and stage the hook:
+   `powershell -ExecutionPolicy Bypass -File scripts/build-hook.ps1`.
+2. Confirm `aegisdesk_hook.dll` exists in `src-tauri/binaries/` (or beside `aegisdesk.exe`).
+3. Launch the overlay and open a browser. `overlay_get_status` must report `hook.dll_present`
+   true, `hook.injected` non-empty, and `hook.faults` at `0` (green hook dot on the pill).
+4. If `hook.needs_elevation` is true, relaunch AegisDesk elevated and repeat.
+5. Only then run rows 1–11.
+
 ## Test procedure
 
 For every row:

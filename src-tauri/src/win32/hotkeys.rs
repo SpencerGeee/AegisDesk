@@ -12,6 +12,7 @@ pub enum Action {
     OcrNow,
     Nudge(i32, i32),
     Cancel,
+    Restore,
     /// HUD-side actions, forwarded to the overlay as a `hud:command` event.
     Hud(&'static str),
     Reset,
@@ -23,6 +24,7 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+Space", Action::ManualAnswer),
     ("Ctrl+Shift+S", Action::VisionShot),
     ("Ctrl+Shift+O", Action::OcrNow),
+    ("Ctrl+Shift+Q", Action::Restore),
     ("Ctrl+Shift+ArrowLeft", Action::Nudge(-24, 0)),
     ("Ctrl+Shift+ArrowRight", Action::Nudge(24, 0)),
     ("Ctrl+Shift+ArrowUp", Action::Nudge(0, -24)),

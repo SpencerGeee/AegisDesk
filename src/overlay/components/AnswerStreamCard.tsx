@@ -17,6 +17,7 @@ export const KEYS: [string, string][] = [
   ["Alt ⇧ ↑ ↓", "Scroll answer"],
   ["Alt ⇧ ← →", "Prev / next"],
   ["Ctrl ⇧ R", "Reset session"],
+  ["Ctrl ⇧ Q", "Restore tray"],
   ["Esc", "Stop answer"],
 ];
 

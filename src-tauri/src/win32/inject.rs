@@ -90,6 +90,11 @@ pub fn stop() {
     LIVE.store(false, Ordering::SeqCst);
 }
 
+/// True when the capture-hook DLL is staged on disk.  The HUD pill turns amber when false.
+pub fn dll_present() -> bool {
+    dll_path().is_some()
+}
+
 /// Snapshot for `overlay_get_status`.  Cheap: no process enumeration on the command path.
 pub fn sweep() -> HookStatus {
     let mut s = status().lock().map(|s| s.clone()).unwrap_or_default();

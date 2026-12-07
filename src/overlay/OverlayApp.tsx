@@ -12,12 +12,13 @@ import LiveTranscriptStrip from "./components/LiveTranscriptStrip";
 export const HUD_WIDTH = 560;
 
 function Notices() {
-  const { status } = useLive(useShallow((s) => ({ status: s.status })));
+  const { status, hook } = useLive(useShallow((s) => ({ status: s.status, hook: s.hook })));
   const local = Object.values(status?.stt_backend ?? {}).includes("whisper_sidecar");
   const notes = [
     local && "Captions are running on local Whisper (slow on this PC). Add a Deepgram key in Settings → Keys for instant live captions.",
     status?.stt_error && `Speech: ${status.stt_error}`,
     status?.ocr === "unavailable" && "Screen reading needs a Windows OCR language pack.",
+    hook && !hook.dll_present && "Capture hook DLL missing: GDI/DXGI capture will see the HUD.",
     ...(status?.hotkey_errors ?? []).map((e) => `Hotkey unavailable: ${e}`),
   ].filter(Boolean) as string[];
   if (!notes.length) return null;
@@ -88,6 +89,7 @@ export default function OverlayApp() {
   };
 
   useEvent("stealth:status", setStealth);
+  useEvent("hook:status", setHook);
   useEvent("session:status", setStatus);
   useEvent("stt:transcript", onTranscript);
   useEvent("screen:context", setScreen);

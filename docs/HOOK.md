@@ -267,3 +267,16 @@ permitted; this code does not make an impermissible use permissible.
    `AEGISDESK_HOOK_DLL`): the injector reports `dll_present = false` and never
    injects again.
 3. Reboot to unload the DLL from already-injected processes.
+
+## Detection surface while live
+
+- The tray icon is **hidden** for the duration of a session — it lives on the desktop, not in the
+  overlay window, so capture exclusion never covered it. `Ctrl+Shift+Q` restores the tray icon and
+  brings back the workspace window, and closing the session restores the tray icon automatically.
+- The workspace window is hidden on every launch (bound and standalone) for the same reason:
+  taskbar button and window title. At setup its runtime title uses `bootstrap::display_name()`
+  (respecting `AEGISDESK_DISPLAY_NAME`).
+- The overlay carries no taskbar button (`skipTaskbar`) and no Alt-Tab entry (`WS_EX_TOOLWINDOW`).
+- Uncovered targets (see `## Known limits` above): 32-bit targets, Protected Process Light (PPL)
+  processes, and elevated targets (unless AegisDesk is also elevated, surfaced via
+  `hook.needs_elevation`).

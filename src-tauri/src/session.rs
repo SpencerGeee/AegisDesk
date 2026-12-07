@@ -186,11 +186,12 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         })
         .await?;
 
-    // Window choreography: bound handoff hides the workspace to the tray.
-    if project_id.is_some() {
-        if let Some(w) = app.get_webview_window("workspace") {
-            let _ = w.hide();
-        }
+    // The workspace advertises itself in the taskbar and in its title; get it off screen.
+    if let Some(w) = app.get_webview_window("workspace") {
+        let _ = w.hide();
+    }
+    if !crate::win32::inject::dll_present() {
+        let _ = app.emit("app:error", "capture hook DLL missing: GDI/DXGI capture will see the HUD".to_string());
     }
     let overlay = app.get_webview_window("overlay").ok_or_else(|| anyhow::anyhow!("overlay window missing"))?;
     if let Ok(Some(m)) = overlay.current_monitor() {
@@ -212,6 +213,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     crate::win32::capture::set_live(true);
     publish_overlay_geometry(app);
     crate::win32::inject::start();
+    let _ = app.emit("hook:status", crate::win32::inject::sweep());
     if locked || !settings.safety_autohide {
         overlay.show()?;
     } else {
@@ -224,6 +226,10 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     state.set_mode(if project_id.is_some() { Mode::ModeBBound } else { Mode::ModeBStandalone });
     bootstrap::keep_awake(true);
     let hotkey_errors = hotkeys::register(app);
+    // Hide the tray only once hotkeys (including Ctrl+Shift+Q Restore) are armed.
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_visible(false);
+    }
 
     let status = Arc::new(Mutex::new(LiveStatus {
         session: Some(session.clone()),
@@ -790,6 +796,9 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     }
     crate::state::cancel_stream(app, None);
     bootstrap::keep_awake(false);
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_visible(true);
+    }
     // Hooks stay installed in the target processes but idle: `enabled` is cleared and the geometry
     // is zeroed.  Removing detours live is riskier than leaving them as passthrough.
     crate::win32::inject::stop();
@@ -1006,6 +1015,16 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                 }
                 Cancel => {
                     crate::state::cancel_stream(&app, None);
+                }
+                Restore => {
+                    if let Some(t) = app.tray_by_id("main") {
+                        let _ = t.set_visible(true);
+                    }
+                    if let Some(w) = app.get_webview_window("workspace") {
+                        let _ = w.show();
+                        let _ = w.unminimize();
+                        let _ = w.set_focus();
+                    }
                 }
                 Hud(cmd) => {
                     let _ = app.emit("hud:command", cmd);
