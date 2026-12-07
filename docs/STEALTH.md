@@ -98,15 +98,20 @@ failure, not a hook failure.
   combination.
 - OCR period is jittered across 2.7–3.3 s instead of a fixed 3.000 s pulse.
 
-### Capture hook (`capture.rs`, `inject.rs`, `capture-hook/`)
+### Capture hook (`capture.rs`, `hud_capture.rs`, `inject.rs`, `capture-hook/`)
 
-- `capture.rs` publishes the overlay rect, HWND, alpha and enable flag through a
-  seqlock page (`Local\AegisDesk.Capture.v1`) before the first show.
+- `hud_capture.rs` renders the HUD with WebView2 `CapturePreview` (unaffected by
+  display affinity), decodes the PNG and publishes straight-BGRA pixels into a
+  double-buffered seqlock page (`Local\AegisDesk.Capture.v2`). The overlay keeps
+  `WDA_EXCLUDEFROMCAPTURE` for its whole lifetime; affinity is never cleared.
+- `capture.rs` publishes the overlay's physical client rect and the enable flag;
+  the page exists before the first show and survives teardown, so DLLs already
+  loaded in other processes never read a dead mapping.
 - `inject.rs` sweeps every 2.4–3.6 s, injects `aegisdesk_hook.dll` into visible
   browsers/recorders by image name, and reports pids, elevation skips and faults.
 - The DLL detours `BitBlt`, `StretchBlt`, `PrintWindow`, `DuplicateOutput` and
-  `AcquireNextFrame`, then composites a freshly printed HUD into the captured
-  frame (clipped and scaled), never onto a screen DC.
+  `AcquireNextFrame`, then composites the published HUD into the captured frame
+  (clipped and scaled), never onto a screen DC.
 - Hooks stay installed and idle after close (`enabled = 0`); the HUD pill is
   green/amber/red from `hook` in `overlay_get_status`.
 - Full design, build steps and limits: [`docs/HOOK.md`](HOOK.md).

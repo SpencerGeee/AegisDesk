@@ -59,8 +59,8 @@ static ORIG_DUPLICATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_ACQUIRE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 thread_local! {
-    /// Set while a detour is compositing so a nested `PrintWindow` (our own HUD snapshot) cannot
-    /// recurse into the compositor.
+    /// Set while a detour is compositing so a nested GDI call (our own DIB blit) cannot recurse
+    /// into the compositor.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -207,7 +207,8 @@ unsafe fn install_dxgi() -> bool {
 }
 
 /// Hook `IDXGIOutputDuplication::AcquireNextFrame` for the vtable behind `duplication`.
-unsafe fn hook_acquire(duplication: *mut c_void) -> bool {    if duplication.is_null() {
+unsafe fn hook_acquire(duplication: *mut c_void) -> bool {
+    if duplication.is_null() {
         return false;
     }
     let vtable = unsafe { *(duplication as *const *const usize) };
@@ -368,9 +369,9 @@ fn gdi_composite(dest: HDC, src: HDC, x: i32, y: i32, cx: i32, cy: i32, sx: i32,
         let dest_rect = Rect { x: dest_origin.x + x, y: dest_origin.y + y, w: cx, h: cy };
         let (src_w, src_h) = stretch.unwrap_or((cx, cy));
         let src_rect = Rect { x: src_origin.x + sx, y: src_origin.y + sy, w: src_w, h: src_h };
-        let Some(mapping) = composite::map(snap.rect(), src_rect, dest_rect) else { return };
-        let Some(frame) = composite::hud(HWND(snap.hwnd as *mut c_void), snap.w, snap.h) else { return };
-        composite::paint_dc(dest, &mapping, &frame, snap.alpha);
+        let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), src_rect, dest_rect) else { return };
+        let Some(frame) = composite::hud() else { return };
+        composite::paint_dc(dest, &mapping, &frame);
     }));
     if result.is_err() {
         shared::fault();
@@ -392,13 +393,19 @@ fn printwindow_composite(target: HWND, hdc: HDC) {
         if unsafe { GetWindowRect(target, &mut window) }.is_err() {
             return;
         }
-        let origin = composite::dc_origin(hdc).unwrap_or_default();
         let w = window.right - window.left;
         let h = window.bottom - window.top;
-        let screen = Rect { x: window.left + origin.x, y: window.top + origin.y, w, h };
-        let Some(mapping) = composite::map(snap.rect(), screen, screen) else { return };
-        let Some(frame) = composite::hud(HWND(snap.hwnd as *mut c_void), snap.w, snap.h) else { return };
-        composite::paint_dc(hdc, &mapping, &frame, snap.alpha);
+        // `PrintWindow(overlay)` writes the window at (0,0) of the DC, so the HUD's screen rect has
+        // to be re-based.  Foreign windows keep their screen coordinates.
+        let screen = if snap.hwnd != 0 && target.0 as isize == snap.hwnd {
+            Rect { x: 0, y: 0, w, h }
+        } else {
+            let origin = composite::dc_origin(hdc).unwrap_or_default();
+            Rect { x: window.left + origin.x, y: window.top + origin.y, w, h }
+        };
+        let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), screen, screen) else { return };
+        let Some(frame) = composite::hud() else { return };
+        composite::paint_dc(hdc, &mapping, &frame);
     }));
     if result.is_err() {
         shared::fault();
@@ -537,9 +544,9 @@ unsafe fn composite_frame(info: *mut DXGI_OUTDUPL_FRAME_INFO, resource: *mut *mu
             let len = mapped.RowPitch as usize * desc.Height as usize;
             let dst = &mut *slice_from_raw_parts_mut(mapped.pData as *mut u8, len);
             let output_rect = Rect { x: origin.0, y: origin.1, w: desc.Width as i32, h: desc.Height as i32 };
-            if let Some(mapping) = composite::map(snap.rect(), output_rect, output_rect) {
-                if let Some(frame) = composite::hud(HWND(snap.hwnd as *mut c_void), snap.w, snap.h) {
-                    composite::blend_buffer(dst, mapped.RowPitch as usize, desc.Height as i32, &mapping, &frame, snap.alpha);
+            if let Some(mapping) = composite::map(snap.rect(), snap.frame_size(), output_rect, output_rect) {
+                if let Some(frame) = composite::hud() {
+                    composite::blend_buffer(dst, mapped.RowPitch as usize, desc.Height as i32, &mapping, &frame);
                 }
             }
             // Upload the modified copy before unmapping: `mapped.pData` is invalid afterwards.

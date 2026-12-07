@@ -3,7 +3,7 @@
 //! The injector (`src-tauri/src/win32/inject.rs`) loads this DLL into target processes; `DllMain`
 //! only spawns the installation thread, because hooking needs COM/DXGI and the loader lock must not
 //! be held while those initialise.  All state comes from the app's shared page
-//! (`Local\AegisDesk.Capture.v1`), so the DLL never talks to the app over IPC.
+//! (`Local\AegisDesk.Capture.v2`), so the DLL never talks to the app over IPC.
 //!
 //! Design notes and the threat model live in `docs/HOOK.md`.
 

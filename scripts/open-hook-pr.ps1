@@ -81,16 +81,19 @@ if (-not (git diff --cached --quiet)) {
     $message = @'
 capture hook: user-mode BitBlt/DXGI compositing
 
-- capture.rs: seqlock shared page + fault counter for the injected DLL.
+- hud_capture.rs: WebView2 CapturePreview publisher (renderer-level, so display
+  affinity is never cleared); PNG -> straight BGRA -> shared page.
+- capture.rs: seqlock page with two BGRA frame slots + fault counter for the DLL.
 - capture-hook/: standalone x64 cdylib, vendored MinHook v1.3.3 (MIT).
   Detours gdi32!BitBlt/StretchBlt, user32!PrintWindow, and the COM slots for
   IDXGIOutput1::DuplicateOutput / IDXGIOutputDuplication::AcquireNextFrame.
-  Composites a PrintWindow snapshot of the HUD (clipped, scaled, premultiplied)
-  into memory DCs and DXGI staging textures; never paints screen DCs.
+  Composites the published HUD (clipped, scaled, premultiplied) into memory DCs
+  and DXGI staging textures; never paints screen DCs.
 - inject.rs: jittered visible-window sweep, per-pid claim, elevation reporting,
   target/blocklist overrides.
-- session/lib: arm the hook before the first show, publish geometry on
-  move/resize/DPI, idle it on close; expose hook status to the HUD pill.
+- session/lib: arm the capture publisher and injector before the first show,
+  publish geometry on move/resize/DPI, idle it on close; expose hook status to
+  the HUD pill.
 - docs/HOOK.md + matrix rows 8-10 now require composited HUD parity.
 '@
     git commit -m $message

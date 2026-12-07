@@ -136,7 +136,16 @@ pub fn publish_overlay_geometry(app: &AppHandle) {
         return;
     }
     let Some(win) = app.get_webview_window("overlay") else { return };
-    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else { return };
+    // CapturePreview returns the webview viewport, i.e. the client area. Use the inner rect so the
+    // composited HUD lands exactly where the user sees it; fall back to the outer rect if the
+    // platform cannot report it.
+    let (pos, size) = match (win.inner_position(), win.inner_size()) {
+        (Ok(pos), Ok(size)) => (pos, size),
+        _ => match (win.outer_position(), win.outer_size()) {
+            (Ok(pos), Ok(size)) => (pos, size),
+            _ => return,
+        },
+    };
     let alpha = state.stealth.lock().map(|s| s.opacity).unwrap_or(1.0);
     crate::win32::capture::publish(hwnd, pos.x, pos.y, size.width as i32, size.height as i32, alpha);
 }
@@ -209,6 +218,9 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         // Nothing is on screen, so injected captures must not paint a hidden HUD.
         crate::win32::capture::set_live(false);
     }
+    // Start the pixel publisher after the first show: `CapturePreview` on a webview that has never
+    // been presented can fail, and four consecutive failures would count a spurious red fault.
+    crate::win32::hud_capture::start(app);
     state.set_mode(if project_id.is_some() { Mode::ModeBBound } else { Mode::ModeBStandalone });
     bootstrap::keep_awake(true);
     let hotkey_errors = hotkeys::register(app);

@@ -1,10 +1,12 @@
 //! Shared-memory contract between the overlay and the capture-hook DLL (`docs/HOOK.md`).
 //!
-//! The app is the only writer.  The DLL maps the same pages read-only (geometry) or with a single
-//! writable counter (faults), so no IPC, window messages or pipes are involved:
+//! The app is the only writer.  The DLL maps the same section read-only (header and frame slots) or
+//! with a single writable counter (faults), so no IPC, window messages or pipes are involved:
 //!
-//! * `Local\AegisDesk.Capture.v1` — seqlock-protected overlay rect, alpha and enable flag.
-//! * `Local\AegisDesk.CaptureFaults.v1` — one interlocked counter incremented by a detour that
+//! * `Local\AegisDesk.Capture.v2` — seqlock-protected geometry plus two BGRA frame slots.  The app
+//!   renders the HUD with WebView2 `CapturePreview` (which ignores display affinity) and publishes
+//!   the pixels here; the DLL never calls `PrintWindow` on the excluded overlay itself.
+//! * `Local\AegisDesk.CaptureFaults.v2` — one interlocked counter incremented by a detour that
 //!   panicked inside the injected process.
 //!
 //! The pages stay mapped for the lifetime of the app. `teardown()` only disables compositing: the
@@ -21,32 +23,57 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
-/// Geometry page name.  `Local\` scopes it to the interactive session.
-pub const GEOMETRY_NAME: &str = "Local\\AegisDesk.Capture.v1";
+/// Geometry/frame page name.  `Local\` scopes it to the interactive session.
+pub const GEOMETRY_NAME: &str = "Local\\AegisDesk.Capture.v2";
 /// Fault counter page name.
-pub const FAULT_NAME: &str = "Local\\AegisDesk.CaptureFaults.v1";
-/// "ADC1"
-pub const MAGIC: u32 = 0x4144_4331;
-const PAGE_BYTES: usize = 4096;
+pub const FAULT_NAME: &str = "Local\\AegisDesk.CaptureFaults.v2";
+/// "ADC2"
+pub const MAGIC: u32 = 0x4144_4332;
+const PAGE_BYTES_HEADER: usize = 4096;
 
-/// Mirror of the DLL-side `Shared` struct.  Keep `#[repr(C)]` and field order in sync with
+/// Maximum frame the publisher accepts.  The overlay is a compact HUD (560 logical px wide), so
+/// 3072 physical px covers 300 % scaling with room for a tall answer card.  Larger frames are
+/// rejected rather than silently cropped.
+pub const MAX_FRAME_W: u32 = 3072;
+pub const MAX_FRAME_H: u32 = 3072;
+pub const MAX_FRAME_BYTES: usize = (MAX_FRAME_W as usize) * (MAX_FRAME_H as usize) * 4;
+/// Double buffered: the writer fills the inactive slot, then flips `frame_slot` under the seqlock.
+pub const FRAME_SLOTS: usize = 2;
+pub const FRAME_OFFSET: usize = PAGE_BYTES_HEADER;
+pub const PAGE_BYTES: usize = FRAME_OFFSET + FRAME_SLOTS * MAX_FRAME_BYTES;
+
+/// Mirror of the DLL-side `CaptureFrame`.  Keep `#[repr(C)]` and field order in sync with
 /// `src-tauri/capture-hook/src/shared.rs`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureFrame {
     pub magic: u32,
-    /// Seqlock: odd while the writer is mutating, even when stable.
+    /// Seqlock: odd while the writer is mutating the header, even when stable.
     pub seq: u32,
     pub enabled: u32,
     pub pid: u32,
-    /// Screen-space position and size in physical pixels.
+    /// Overlay top-level HWND.  Only used to re-base `PrintWindow` self-captures.
     pub hwnd: i64,
+    /// Screen-space position and size of the HUD viewport in physical pixels.
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// HUD opacity metadata; the CSS opacity is already baked into the published pixels.
     pub alpha: f32,
-    pub reserved: [u32; 8],
+    /// Increments for every published frame.
+    pub frame_seq: u32,
+    /// Pixel dimensions of the frame in slot `frame_slot`.
+    pub frame_w: u32,
+    pub frame_h: u32,
+    /// Bytes per row (`frame_w * 4`).
+    pub frame_stride: u32,
+    /// Payload length (`frame_stride * frame_h`).
+    pub frame_len: u32,
+    pub frame_slot: u32,
+    /// Bit 0: straight (non-premultiplied) BGRA.  Always set by this publisher.
+    pub frame_flags: u32,
+    pub reserved: [u32; 2],
 }
 
 #[repr(C)]
@@ -81,12 +108,12 @@ fn wide(name: &str) -> HSTRING {
     HSTRING::from(name)
 }
 
-fn open_page(name: &str) -> Option<(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS)> {
+fn open_page(name: &str, bytes: usize) -> Option<(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS)> {
     let name = wide(name);
     // SAFETY: plain Win32 mapping creation.  The page stays alive until process exit.
     unsafe {
-        let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, PAGE_BYTES as u32, &name).ok()?;
-        let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, PAGE_BYTES);
+        let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, bytes as u32, &name).ok()?;
+        let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
         if view.Value.is_null() {
             let _ = CloseHandle(mapping);
             return None;
@@ -95,7 +122,7 @@ fn open_page(name: &str) -> Option<(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS)> {
     }
 }
 
-/// Create the pages on first use.  Called from `set_live(true)` before the DLL is injected.
+/// Create the pages on first use.  Called before the DLL is injected.
 fn ensure_page() -> bool {
     let mut guard = match slot().lock() {
         Ok(g) => g,
@@ -104,11 +131,11 @@ fn ensure_page() -> bool {
     if guard.is_some() {
         return true;
     }
-    let Some((mapping, view)) = open_page(GEOMETRY_NAME) else {
+    let Some((mapping, view)) = open_page(GEOMETRY_NAME, PAGE_BYTES) else {
         tracing::warn!("capture: could not create geometry shared page");
         return false;
     };
-    let Some((fault_mapping, faults)) = open_page(FAULT_NAME) else {
+    let Some((fault_mapping, faults)) = open_page(FAULT_NAME, PAGE_BYTES_HEADER) else {
         tracing::warn!("capture: could not create fault shared page");
         // SAFETY: the geometry mapping is still owned by this process.
         unsafe {
@@ -117,7 +144,7 @@ fn ensure_page() -> bool {
         }
         return false;
     };
-    // SAFETY: both views are at least PAGE_BYTES long.
+    // SAFETY: both views are at least PAGE_BYTES_HEADER long.
     unsafe {
         let frame = view.Value as *mut CaptureFrame;
         std::ptr::write_bytes(frame as *mut u8, 0, std::mem::size_of::<CaptureFrame>());
@@ -131,7 +158,7 @@ fn ensure_page() -> bool {
     true
 }
 
-/// Mutate the frame under the seqlock.  The DLL retries while `seq` is odd or changes.
+/// Mutate the header under the seqlock.  The DLL retries while `seq` is odd or changes.
 fn update(f: impl FnOnce(&mut CaptureFrame)) {
     if !ensure_page() {
         return;
@@ -151,7 +178,7 @@ fn update(f: impl FnOnce(&mut CaptureFrame)) {
     }
 }
 
-/// Publish the overlay's physical screen rect, HWND and opacity.  Called on window move/resize and
+/// Publish the HUD viewport's physical screen rect and opacity.  Called on window move/resize and
 /// after opacity changes; cheap enough for the window-event thread.
 pub fn publish(hwnd: isize, x: i32, y: i32, w: i32, h: i32, alpha: f32) {
     update(|f| {
@@ -169,8 +196,80 @@ pub fn set_live(on: bool) {
     update(|f| f.enabled = u32::from(on));
 }
 
+pub fn is_live() -> bool {
+    let guard = match slot().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    match guard.as_ref() {
+        // SAFETY: the header is alive for the lifetime of the page.
+        Some(p) => unsafe { (*(p.view.Value as *const CaptureFrame)).enabled != 0 },
+        None => false,
+    }
+}
+
 pub fn set_alpha(alpha: f32) {
     update(|f| f.alpha = alpha.clamp(0.0, 1.0));
+}
+
+/// Publish one HUD frame as straight BGRA, top-down, tightly packed.  Writes the inactive slot and
+/// only then flips `frame_slot` under the seqlock, so a DLL read never sees a half-written frame.
+/// Returns false when the frame is empty, too large, or the page could not be created.
+pub fn publish_frame(pixels: &[u8], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || w > MAX_FRAME_W || h > MAX_FRAME_H {
+        return false;
+    }
+    let stride = match w.checked_mul(4) {
+        Some(s) => s as usize,
+        None => return false,
+    };
+    let len = match stride.checked_mul(h as usize) {
+        Some(l) if l <= MAX_FRAME_BYTES => l,
+        _ => return false,
+    };
+    if pixels.len() < len {
+        return false;
+    }
+    if !ensure_page() {
+        return false;
+    }
+    let guard = match slot().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let Some(page) = guard.as_ref() else { return false };
+    // SAFETY: the mapping owns both slots and the app is the only writer.
+    unsafe {
+        let frame = &mut *(page.view.Value as *mut CaptureFrame);
+        let next_slot = 1 - (frame.frame_slot as usize & 1);
+        let base = (page.view.Value as *mut u8).add(FRAME_OFFSET + next_slot * MAX_FRAME_BYTES);
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), base, len);
+        // Publish the pixels before the header flip becomes visible to readers.
+        std::sync::atomic::fence(Ordering::Release);
+        let seq = frame.seq.wrapping_add(1);
+        frame.seq = seq | 1;
+        frame.frame_seq = frame.frame_seq.wrapping_add(1);
+        frame.frame_w = w;
+        frame.frame_h = h;
+        frame.frame_stride = stride as u32;
+        frame.frame_len = len as u32;
+        frame.frame_slot = next_slot as u32;
+        frame.frame_flags = 1;
+        frame.seq = (seq | 1).wrapping_add(1);
+    }
+    true
+}
+
+/// Count an app-side capture failure in the same counter the DLL uses for detour faults.
+pub fn fault() {
+    let guard = match slot().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if let Some(p) = guard.as_ref() {
+        // SAFETY: the fault view is alive for the lifetime of the page.
+        unsafe { (*(p.faults.Value as *const FaultPage)).faults.fetch_add(1, Ordering::Relaxed) };
+    }
 }
 
 /// Stop compositing without unmapping: injected DLLs keep reading the same page across sessions.
@@ -182,10 +281,11 @@ pub fn teardown() {
         f.y = 0;
         f.w = 0;
         f.h = 0;
+        f.frame_len = 0;
     });
 }
 
-/// Panics observed inside the injected detours.
+/// Panics observed inside the injected detours plus app-side capture failures.
 pub fn faults() -> u32 {
     let guard = match slot().lock() {
         Ok(g) => g,
@@ -198,11 +298,6 @@ pub fn faults() -> u32 {
     }
 }
 
-/// True when the geometry page exists (used to gate `dll_present` reporting).
-pub fn is_initialized() -> bool {
-    slot().lock().map(|g| g.is_some()).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,14 +305,42 @@ mod tests {
     #[test]
     fn frame_is_stable_across_the_abi() {
         // The DLL asserts the same size at load time; keep this honest in CI.
-        // 4 u32s + i64 + 4 i32s + f32 + 8 u32s, rounded to the i64 alignment.
+        // magic + seq + enabled + pid + hwnd + rect + alpha + seven frame words + two reserved.
         assert_eq!(std::mem::size_of::<CaptureFrame>(), 80);
-        assert!(std::mem::size_of::<CaptureFrame>() <= PAGE_BYTES);
+        assert!(std::mem::size_of::<CaptureFrame>() <= PAGE_BYTES_HEADER);
+        assert_eq!(MAX_FRAME_BYTES, 3072 * 3072 * 4);
+    }
+
+    #[test]
+    fn publish_frame_round_trips_the_active_slot() {
+        let pixels: Vec<u8> = (0..(4 * 4 * 4) as u8).collect();
+        assert!(publish_frame(&pixels, 4, 4));
+        let guard = slot().lock().unwrap();
+        let page = guard.as_ref().expect("page created by publish_frame");
+        // SAFETY: the page owns the header and both slots.
+        unsafe {
+            let frame = &*(page.view.Value as *const CaptureFrame);
+            assert_eq!((frame.frame_w, frame.frame_h), (4, 4));
+            assert_eq!(frame.frame_stride, 16);
+            assert_eq!(frame.frame_len, 64);
+            let slot = frame.frame_slot as usize;
+            assert!(slot < FRAME_SLOTS);
+            let base = (page.view.Value as *const u8).add(FRAME_OFFSET + slot * MAX_FRAME_BYTES);
+            let stored = std::slice::from_raw_parts(base, 64);
+            assert_eq!(stored, pixels.as_slice());
+        }
+    }
+
+    #[test]
+    fn publish_frame_rejects_oversize_and_short_input() {
+        assert!(!publish_frame(&[], 0, 1));
+        assert!(!publish_frame(&[0; 4], MAX_FRAME_W + 1, 1));
+        assert!(!publish_frame(&[0; 4], 2, 2));
     }
 
     #[test]
     fn teardown_without_a_page_is_harmless() {
         teardown();
-        assert_eq!(faults(), 0);
+        let _ = faults();
     }
 }

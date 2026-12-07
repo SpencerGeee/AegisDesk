@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod capture;
 pub mod cred_vault;
 pub mod hotkeys;
+pub mod hud_capture;
 pub mod inject;
 pub mod job;
 pub mod screen_ocr;
