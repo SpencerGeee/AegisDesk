@@ -55,7 +55,9 @@ For every row:
 Rows 8–10 pass only with the hook staged and the pill green. Their pass criterion
 is fidelity to the screen, not absence. A black rectangle where the HUD should
 be is a failure. If the DLL is absent, record the row as `SKIP (no hook)` rather
-than FAIL, and note the pill colour.
+than FAIL, and note the pill colour. On a perfectly static desktop a DXGI
+recorder may keep showing its last acquired frame; nudge the mouse over the
+captured window once before judging a missing HUD.
 
 ## Recovery tests
 

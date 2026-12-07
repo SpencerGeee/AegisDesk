@@ -128,7 +128,7 @@ failure, not a hook failure.
 | Click the overlay with click-through off | The browser/call window keeps foreground focus and its toolbar does not blur |
 | Ask box focused, then dismissed | HUD takes focus only while typing; focus returns to the previous app |
 | 30 min idle | Display stays awake and affinity never drops |
-| Close and relaunch the overlay | No stacked subclass, hooks are re-installed, affinity verified before first show, `enabled = 0` after close |
+| Close and relaunch the overlay | No stacked subclass; a second launch reuses idle detours; affinity verified before first show; `enabled = 0` after close |
 
 ## Operator rules
 
