@@ -1,0 +1,188 @@
+//! GitHub sign-in (OAuth device flow, pasted token, or `gh auth token` import) and shallow clones of the
+//! user's repos into %APPDATA%/AegisDesk/repos for indexing. The token lives only in Credential Manager
+//! ("AegisDesk:github") and in memory for a request; it is never written into a clone's .git/config.
+use crate::llm::{http_client, AuthCredential, AuthCredentialProvider};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+const API: &str = "https://api.github.com";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GhRepo {
+    pub full_name: String,
+    pub default_branch: String,
+    pub private: bool,
+    pub description: Option<String>,
+    pub pushed_at: Option<String>,
+}
+
+pub async fn token(auth: &dyn AuthCredentialProvider) -> anyhow::Result<Zeroizing<String>> {
+    match auth.resolve("github").await? {
+        AuthCredential::ApiKey { secret } => Ok(Zeroizing::new(secret.to_string())),
+        _ => anyhow::bail!("not signed in to GitHub"),
+    }
+}
+
+fn gh(rb: reqwest::RequestBuilder, tok: &str) -> reqwest::RequestBuilder {
+    rb.bearer_auth(tok).header("User-Agent", "AegisDesk").header("Accept", "application/vnd.github+json").timeout(Duration::from_secs(15))
+}
+
+pub async fn device_start(client_id: &str) -> anyhow::Result<DeviceCode> {
+    if client_id.trim().is_empty() {
+        anyhow::bail!("set your GitHub OAuth App Client ID first (Settings → GitHub)");
+    }
+    let r = http_client()
+        .post("https://github.com/login/device/code")
+        .header("Accept", "application/json")
+        .form(&[("client_id", client_id.trim()), ("scope", "repo read:user")])
+        .send()
+        .await?;
+    let v: serde_json::Value = r.json().await?;
+    if let Some(e) = v["error_description"].as_str().or(v["error"].as_str()) {
+        anyhow::bail!("GitHub: {e} (is device flow enabled on the OAuth App?)");
+    }
+    Ok(serde_json::from_value(v)?)
+}
+
+/// Poll until the user approves the code in the browser (or it expires). Returns the access token.
+pub async fn device_wait(client_id: &str, code: &DeviceCode) -> anyhow::Result<Zeroizing<String>> {
+    let mut interval = code.interval.max(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in.min(900));
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        let v: serde_json::Value = http_client()
+            .post("https://github.com/login/oauth/access_token")
+            .header("Accept", "application/json")
+            .form(&[("client_id", client_id.trim()), ("device_code", code.device_code.as_str()), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")])
+            .send()
+            .await?
+            .json()
+            .await?;
+        if let Some(t) = v["access_token"].as_str() {
+            return Ok(Zeroizing::new(t.to_string()));
+        }
+        match v["error"].as_str() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => interval += 5,
+            Some(e) => anyhow::bail!("GitHub sign-in failed: {}", v["error_description"].as_str().unwrap_or(e)),
+            None => anyhow::bail!("GitHub sign-in: unexpected response"),
+        }
+    }
+    anyhow::bail!("GitHub sign-in code expired, start again")
+}
+
+/// Token from an existing GitHub CLI login, if `gh` is installed and signed in.
+pub fn gh_cli_token() -> anyhow::Result<Zeroizing<String>> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["auth", "token"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|_| anyhow::anyhow!("GitHub CLI (gh) not found"))?;
+    let t = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    if !out.status.success() || t.is_empty() {
+        anyhow::bail!("gh is not signed in (run `gh auth login`)");
+    }
+    Ok(t)
+}
+
+pub async fn user(tok: &str) -> anyhow::Result<String> {
+    let v: serde_json::Value = gh(http_client().get(format!("{API}/user")), tok).send().await?.error_for_status()?.json().await?;
+    Ok(v["login"].as_str().unwrap_or_default().to_string())
+}
+
+/// Repos the user can read, most recently pushed first (up to 300).
+pub async fn repos(tok: &str) -> anyhow::Result<Vec<GhRepo>> {
+    let mut out = vec![];
+    for page in 1..=3 {
+        let url = format!("{API}/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator,organization_member");
+        let v: Vec<serde_json::Value> = gh(http_client().get(url), tok).send().await?.error_for_status()?.json().await?;
+        let n = v.len();
+        out.extend(v.into_iter().map(|r| GhRepo {
+            full_name: r["full_name"].as_str().unwrap_or_default().into(),
+            default_branch: r["default_branch"].as_str().unwrap_or("main").into(),
+            private: r["private"].as_bool().unwrap_or(false),
+            description: r["description"].as_str().map(Into::into),
+            pushed_at: r["pushed_at"].as_str().map(Into::into),
+        }));
+        if n < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn valid_name(full: &str) -> bool {
+    let mut parts = full.split('/');
+    let ok = |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+pub fn clone_dir(full_name: &str) -> PathBuf {
+    let mut p = crate::state::app_data_dir().join("repos");
+    for part in full_name.split('/') {
+        p.push(part);
+    }
+    p
+}
+
+/// Shallow clone (depth 1) or, if already cloned, fetch + hard reset to the branch tip. Blocking: call in spawn_blocking.
+/// This is AegisDesk's own cache copy, never a user's working repo.
+pub fn clone_or_sync(full_name: &str, branch: &str, tok: &str, progress: impl Fn(usize, usize)) -> anyhow::Result<PathBuf> {
+    if !valid_name(full_name) || branch.is_empty() || branch.contains("..") {
+        anyhow::bail!("invalid repository name or branch");
+    }
+    let dir = clone_dir(full_name);
+    let tok = Zeroizing::new(tok.to_string());
+    let mut cb = git2::RemoteCallbacks::new();
+    cb.credentials(move |_, _, _| git2::Cred::userpass_plaintext("x-access-token", &tok));
+    cb.transfer_progress(move |p| {
+        progress(p.received_objects(), p.total_objects());
+        true
+    });
+    let mut fo = git2::FetchOptions::new();
+    fo.remote_callbacks(cb).depth(1);
+    let url = format!("https://github.com/{full_name}.git");
+    let repo = match git2::Repository::open(&dir) {
+        Ok(r) => r,
+        Err(_) => {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)?; // half-finished clone from an interrupted run
+            }
+            std::fs::create_dir_all(&dir)?;
+            return git2::build::RepoBuilder::new().branch(branch).fetch_options(fo).clone(&url, &dir).map(|_| dir).map_err(|e| anyhow::anyhow!("clone failed: {}", e.message()));
+        }
+    };
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    repo.find_remote("origin")?.fetch(&[refspec.as_str()], Some(&mut fo), None).map_err(|e| anyhow::anyhow!("sync failed: {}", e.message()))?;
+    let tip = repo.find_reference(&format!("refs/remotes/origin/{branch}"))?.peel_to_commit()?;
+    repo.reset(tip.as_object(), git2::ResetType::Hard, None)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_tricks() {
+        assert!(valid_name("octo/hello-world"));
+        assert!(valid_name("a.b/c_d"));
+        for bad in ["..", "../x", "a/..", "a/b/c", "a", "a/", "/b", "a\\b/c", "a/b c"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+}

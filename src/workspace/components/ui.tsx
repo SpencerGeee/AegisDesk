@@ -1,8 +1,10 @@
 import type { LucideIcon } from "lucide-react";
-import { Check, Copy, FolderGit2 } from "lucide-react";
+import { Check, Copy, FolderGit2, Globe } from "lucide-react";
+import { open } from "@tauri-apps/plugin-shell";
 import type { StreamState } from "../../shared/ipc";
+import type { WebSource } from "../../shared/types";
 import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import StreamMarkdown from "../../shared/StreamMarkdown";
 
 export const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
 
@@ -73,7 +75,7 @@ export const textareaCls = "field rounded-[10px] px-3 py-2.5 text-[13px] leading
 export function Markdown({ text }: { text: string }) {
   return (
     <div className="prose-hud text-[13.5px] leading-[1.65] text-zinc-200">
-      <ReactMarkdown>{text}</ReactMarkdown>
+      <StreamMarkdown text={text} />
     </div>
   );
 }
@@ -183,5 +185,45 @@ export function StreamMeta({ stream, live }: { stream: StreamState; live?: boole
         </Badge>
       )}
     </>
+  );
+}
+
+const host = (u: string) => {
+  try {
+    return new URL(u).hostname.replace(/^www\./, "");
+  } catch {
+    return u;
+  }
+};
+
+/** Numbered web citations; opens in the system browser. */
+export function WebSources({ sources }: { sources: WebSource[] }) {
+  if (sources.length === 0) return null;
+  return (
+    <div className="mt-4 border-t border-hairline pt-3">
+      <div className="mb-2 flex items-center gap-1.5 text-[11.5px] text-mute">
+        <Globe size={13} /> Web sources
+      </div>
+      <ol className="flex flex-wrap gap-1.5">
+        {sources.map((s, i) => {
+          const h = host(s.url);
+          const showHost = h !== s.title && !h.includes("vertexaisearch");
+          return (
+            <li key={s.url} className="min-w-0">
+              <button
+                type="button"
+                onClick={() => void open(s.url)}
+                title={s.url}
+                className="flex max-w-[300px] items-center gap-1.5 rounded-[7px] border border-hairline bg-white/[0.02] px-2 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-hairline-strong hover:text-white"
+              >
+                <span className="tnum font-mono text-[10px] text-cyan">{i + 1}</span>
+                <span className="truncate">{s.title || h}</span>
+                {showHost && <span className="shrink-0 text-mute">{h}</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }

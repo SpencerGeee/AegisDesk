@@ -12,6 +12,9 @@ pub enum Action {
     OcrNow,
     Nudge(i32, i32),
     Cancel,
+    /// HUD-side actions, forwarded to the overlay as a `hud:command` event.
+    Hud(&'static str),
+    Reset,
 }
 
 const BINDINGS: &[(&str, Action)] = &[
@@ -24,6 +27,12 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+ArrowRight", Action::Nudge(24, 0)),
     ("Ctrl+Shift+ArrowUp", Action::Nudge(0, -24)),
     ("Ctrl+Shift+ArrowDown", Action::Nudge(0, 24)),
+    ("Ctrl+Shift+Enter", Action::Hud("focus_ask")),
+    ("Alt+Shift+ArrowUp", Action::Hud("scroll_up")),
+    ("Alt+Shift+ArrowDown", Action::Hud("scroll_down")),
+    ("Alt+Shift+ArrowLeft", Action::Hud("prev")),
+    ("Alt+Shift+ArrowRight", Action::Hud("next")),
+    ("Ctrl+Shift+R", Action::Reset),
 ];
 
 /// Tried in order when the primary combo is already claimed by another process.

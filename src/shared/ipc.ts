@@ -16,6 +16,8 @@ export const api = {
   rubricUpdateStatus: (criterionId: string, status: T.RubricCriterion["status"], notes?: string) =>
     invoke<void>("rubric_update_status", { criterionId, status, notes }),
   getDiff: (projectId: string, diffMode: T.DiffMode, baseRef?: string) => invoke<string>("workspace_get_diff", { projectId, diffMode, baseRef }),
+  ask: (projectId: string | null, question: string, history: T.AskTurn[], deep = false) =>
+    invoke<string>("workspace_ask", { projectId, question, history, deep }),
   generatePlan: (projectId: string, focusRubricIds: string[]) => invoke<string>("workspace_generate_plan", { projectId, focusRubricIds }),
   auditDiff: (projectId: string, diffMode: T.DiffMode, baseRef?: string) =>
     invoke<T.AuditReport>("workspace_audit_diff", { projectId, diffMode, baseRef }),
@@ -32,8 +34,18 @@ export const api = {
   setStealth: (opts: { clickThrough?: boolean; opacity?: number; panicHide?: boolean }) =>
     invoke<T.StealthStatus>("overlay_set_stealth_opts", opts),
   overlayStatus: () => invoke<T.OverlayStatus>("overlay_get_status"),
-  triggerAnswer: (trigger: "manual_audio" | "vision_shot" | "ocr_only", promptOverride?: string) =>
+  triggerAnswer: (trigger: "manual_audio" | "vision_shot" | "ocr_only" | "typed", promptOverride?: string) =>
     invoke<string>("overlay_trigger_answer", { trigger, promptOverride }),
+  setTyping: (on: boolean) => invoke<void>("overlay_set_typing", { on }),
+  resetSession: () => invoke<void>("overlay_reset"),
+  zenModels: () => invoke<T.ZenModel[]>("zen_models"),
+  githubStatus: () => invoke<T.GithubStatus>("github_status"),
+  githubDeviceStart: () => invoke<T.DeviceCode>("github_device_start"),
+  githubDeviceWait: (code: T.DeviceCode) => invoke<string>("github_device_wait", { code }),
+  githubImportGh: () => invoke<string>("github_import_gh"),
+  githubSetToken: (token: string) => invoke<string>("github_set_token", { token }),
+  githubRepos: () => invoke<T.GhRepo[]>("github_repos"),
+  githubClone: (fullName: string, branch: string) => invoke<string>("github_clone", { fullName, branch }),
   setAutoAnswer: (on: boolean) => invoke<void>("overlay_set_auto_answer", { on }),
   forceOcr: () => invoke<void>("overlay_force_ocr"),
   exportTranscript: (sessionId: string, format: "md" | "json") => invoke<string>("session_export_transcript", { sessionId, format }),
@@ -61,7 +73,11 @@ export interface EventMap {
   "screen:context": T.ScreenContext;
   "answer:start": T.AnswerStart;
   "index:progress": T.IndexProgress;
+  "embed:progress": T.EmbedProgress;
   "artifacts:changed": string;
+  "projects:changed": string;
+  "git:progress": T.GitProgress;
+  "hud:command": "focus_ask" | "scroll_up" | "scroll_down" | "prev" | "next" | "reset";
   "app:error": string;
 }
 
@@ -80,8 +96,8 @@ export function useEvent<K extends keyof EventMap>(name: K, handler: (payload: E
   }, [name]);
 }
 
-export interface StreamState { text: string; done: boolean; error: string | null; usage: T.Usage | null; provider: string | null }
-export const EMPTY_STREAM: StreamState = { text: "", done: false, error: null, usage: null, provider: null };
+export interface StreamState { text: string; done: boolean; error: string | null; usage: T.Usage | null; provider: string | null; sources: T.WebSource[] }
+export const EMPTY_STREAM: StreamState = { text: "", done: false, error: null, usage: null, provider: null, sources: [] };
 
 /** Apply one token event to a stream state (pure; unit-tested). */
 export function reduceToken(s: StreamState, e: T.TokenEvent): StreamState {
@@ -91,6 +107,7 @@ export function reduceToken(s: StreamState, e: T.TokenEvent): StreamState {
     error: e.error ?? s.error,
     usage: e.usage ?? s.usage,
     provider: e.provider ?? s.provider,
+    sources: e.sources ?? s.sources,
   };
 }
 

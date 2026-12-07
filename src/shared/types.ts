@@ -44,18 +44,33 @@ export interface FilePreview { path: string; before: string; after: string | nul
 export interface Usage { input_tokens: number; cached_tokens: number; output_tokens: number; cost_usd: number }
 export interface TokenEvent {
   handle_id: string; delta_text: string; is_final: boolean; usage: Usage | null; error: string | null; provider: string | null;
+  sources?: WebSource[];
 }
+export interface WebSource { title: string; url: string }
+export interface EmbedProgress { done: number; total: number; paused: boolean; error: string | null }
+export interface AskTurn { question: string; answer: string }
 
 export interface ProviderConfig { label: string; kind: ProviderKind; base_url: string; model: string; credential_id: string | null; enabled: boolean }
 export interface AppSettings {
   providers: ProviderConfig[]; stt_preference: SttPreference; auto_answer: boolean; hud_opacity: number;
   whisper_model: string; ocr_enabled: boolean; safety_autohide: boolean; capture_candidate_mic: boolean;
+  web_search: boolean;
+  providers_rev: number;
+  github_client_id: string;
 }
 export interface AppInfo { mode: Mode; data_dir: string; patches_dir: string; silero_vad: boolean; whisper_model: boolean; whisper_sidecar: boolean }
 
 export interface StealthStatus {
   excluded_from_capture: boolean; click_through_enabled: boolean; panic_hidden: boolean; opacity: number;
   last_verified_unix_ms: number; dwm_recovery_count: number;
+}
+/** Capture-hook state mirrored from `win32::inject::HookStatus`. */
+export interface HookStatus {
+  injected: number[];
+  skipped_elevated: number[];
+  needs_elevation: boolean;
+  dll_present: boolean;
+  faults: number;
 }
 export interface LiveSession {
   id: string; project_id: string | null; mode: "standalone" | "bound"; stt_backend: string;
@@ -66,7 +81,7 @@ export interface LiveStatus {
   screen_title: string | null; screen_chars: number; auto_answer: boolean; hotkey_errors: string[];
   dropped_frames: number; audio_recoveries: number; jitter_ms: number; answering: boolean; last_question: string | null;
 }
-export interface OverlayStatus { stealth: StealthStatus; live: LiveStatus }
+export interface OverlayStatus { stealth: StealthStatus; live: LiveStatus; hook: HookStatus }
 export interface TranscriptDelta {
   speaker: SpeakerChannel; text: string; is_final: boolean; confidence: number; audio_latency_ms: number; timestamp_ms: number; engine: string;
 }
@@ -89,3 +104,9 @@ export interface TelemetryView { events: TelemetryEvent[]; summary: TelemetrySum
 export interface ModeScore { mode: string; recall_at_5: number; mrr: number; ndcg_at_5: number; mean_search_ms: number }
 export interface RagEvalReport { queries: number; scores: ModeScore[] }
 export interface SessionRow { id: string; project_id: string | null; mode: string; stt_backend: string; llm_model: string; started_at: number; ended_at: number | null }
+
+export interface ZenModel { id: string; name: string; free: boolean }
+export interface GithubStatus { login: string | null; client_id_set: boolean }
+export interface DeviceCode { device_code: string; user_code: string; verification_uri: string; interval: number; expires_in: number }
+export interface GhRepo { full_name: string; default_branch: string; private: boolean; description: string | null; pushed_at: string | null }
+export interface GitProgress { repo: string; received: number; total: number }

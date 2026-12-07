@@ -70,11 +70,12 @@ pub struct LiveRuntime {
     segs: Arc<Mutex<VecDeque<Seg>>>,
     partial: Arc<Mutex<String>>,
     spec: Arc<SpeculativeCache>,
-    last_auto: Mutex<Option<Instant>>,
     triggers_paused: AtomicBool,
     stats: Vec<Arc<wasapi::AudioStats>>,
     status: Arc<Mutex<LiveStatus>>,
     current_stream: Mutex<Option<String>>,
+    /// Session Q/A memory for follow-ups ("and why not X?"), newest last, capped at 6.
+    qa: Arc<Mutex<VecDeque<(String, String)>>>,
 }
 
 fn emit_status(app: &AppHandle, st: &Arc<Mutex<LiveStatus>>) {
@@ -97,7 +98,10 @@ fn update_stealth(app: &AppHandle, f: impl FnOnce(&mut stealth::StealthStatus)) 
 }
 
 /// Install capture exclusion on the overlay's top-level HWND (on the UI thread) and verify it.
-fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
+///
+/// Both the UI-thread round trip and `assert_all` are blocking Win32 work (`recv_timeout` waits up
+/// to 3 s); they run on the blocking pool so a slow DWM cannot stall the async runtime.
+async fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
     let win = app.get_webview_window("overlay").ok_or_else(|| anyhow::anyhow!("overlay window missing"))?;
     let raw = win.hwnd()?.0 as isize;
     app.state::<AppState>().overlay_hwnd.store(raw, Ordering::Relaxed);
@@ -114,10 +118,27 @@ fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
         });
         let _ = tx.send(ok);
     })?;
-    let locked = rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false);
+    let locked = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false))
+        .await
+        .unwrap_or(false);
     // The install path only tries once; reconcile all tracked top-levels here before the first show.
-    let reconciled = stealth::assert_all() > 0;
+    let reconciled = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
     Ok(locked || reconciled)
+}
+
+/// Publish the overlay's physical screen rect and opacity to the capture-hook shared page.  Called
+/// on every move/resize/DPI change and after visibility toggles; a no-op before `install_stealth`
+/// has recorded the HWND.
+pub fn publish_overlay_geometry(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let hwnd = state.overlay_hwnd.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    let Some(win) = app.get_webview_window("overlay") else { return };
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else { return };
+    let alpha = state.stealth.lock().map(|s| s.opacity).unwrap_or(1.0);
+    crate::win32::capture::publish(hwnd, pos.x, pos.y, size.width as i32, size.height as i32, alpha);
 }
 
 pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPreference) -> anyhow::Result<LiveSession> {
@@ -164,18 +185,29 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     }
     let overlay = app.get_webview_window("overlay").ok_or_else(|| anyhow::anyhow!("overlay window missing"))?;
     if let Ok(Some(m)) = overlay.current_monitor() {
-        let _ = overlay.set_position(tauri::PhysicalPosition::new(m.position().x + m.size().width as i32 - 520, m.position().y + 80));
+        // Top-centre, like Cluely; the HUD sizes its own height to content.
+        let w = (560.0 * m.scale_factor()) as i32;
+        let _ = overlay.set_size(tauri::LogicalSize::new(560.0, 60.0));
+        let _ = overlay.set_position(tauri::PhysicalPosition::new(m.position().x + (m.size().width as i32 - w) / 2, m.position().y + (16.0 * m.scale_factor()) as i32));
     }
     // Apply affinity BEFORE first show so the HUD never appears in a capture.
-    let locked = install_stealth(app)?;
+    let locked = install_stealth(app).await?;
     update_stealth(app, |s| {
         s.excluded_from_capture = locked;
         s.panic_hidden = false;
         s.opacity = settings.hud_opacity;
         s.last_verified_unix_ms = now_ms();
     });
+    // Arm the capture hook before the first show.  `set_live` creates the shared page the DLL
+    // reads; the injector then arms itself in browsers/recorders already running.
+    crate::win32::capture::set_live(true);
+    publish_overlay_geometry(app);
+    crate::win32::inject::start();
     if locked || !settings.safety_autohide {
         overlay.show()?;
+    } else {
+        // Nothing is on screen, so injected captures must not paint a hidden HUD.
+        crate::win32::capture::set_live(false);
     }
     state.set_mode(if project_id.is_some() { Mode::ModeBBound } else { Mode::ModeBStandalone });
     bootstrap::keep_awake(true);
@@ -198,11 +230,11 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         segs: Arc::new(Mutex::new(VecDeque::new())),
         partial: Arc::new(Mutex::new(String::new())),
         spec: Arc::new(SpeculativeCache::default()),
-        last_auto: Mutex::new(None),
         triggers_paused: AtomicBool::new(false),
         stats: vec![],
         status: status.clone(),
         current_stream: Mutex::new(None),
+        qa: Arc::new(Mutex::new(VecDeque::new())),
     };
 
     // 700 ms affinity watchdog (PRD §4.3 StealthDegraded → ReassertAffinity).  The reconciler knows
@@ -321,6 +353,22 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     } else if let Ok(mut s) = status.lock() {
         s.ocr = "disabled".into();
     }
+    // Latency (Cluely-style persistent link): keep provider connections hot, preload the query embedder, and raise
+    // process priority so a slow or loaded PC can't starve capture, STT or the answer stream.
+    crate::win32::set_live_priority(true);
+    let (chain_w, stop_w) = (settings.providers.clone(), stop.clone());
+    rt.tasks.push(tauri::async_runtime::spawn(async move {
+        while !stop_w.load(Ordering::Relaxed) {
+            crate::llm::prewarm(&chain_w).await;
+            tokio::time::sleep(Duration::from_secs(45)).await;
+        }
+    }));
+    if session.project_id.is_some() {
+        let e = state.embedder.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = e.embed_one("warmup");
+        });
+    }
     emit_status(app, &status);
     *state.live.lock().await = Some(rt);
     Ok(session)
@@ -381,8 +429,19 @@ fn ocr_loop(app: AppHandle, session_id: String, stop: Arc<AtomicBool>, screen: A
 
 async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<TranscriptDelta>) {
     let mut last_spec = Instant::now() - Duration::from_secs(5);
+    // End-of-turn debounce: a qualifying final arms a short hold; any further interviewer speech disarms it,
+    // so we answer once they've actually stopped (Cluely-style), with the whole turn as the question.
+    let mut pending: Option<(tauri::async_runtime::JoinHandle<()>, Arc<AtomicBool>)> = None;
+    let mut last_fired = String::new();
     while let Some(d) = rx.recv().await {
         let _ = app.emit("stt:transcript", &d);
+        if d.speaker == SpeakerChannel::Interviewer && !d.text.trim().is_empty() {
+            if let Some((h, started)) = pending.take() {
+                if !started.load(Ordering::Relaxed) {
+                    h.abort();
+                }
+            }
+        }
         let state = app.state::<AppState>();
         let guard = state.live.lock().await;
         let Some(rt) = guard.as_ref() else { break };
@@ -407,59 +466,116 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
             }
             continue;
         }
-        if let Ok(mut segs) = rt.segs.lock() {
-            segs.push_back(Seg { speaker: d.speaker, text: d.text.clone(), at: Instant::now() });
-            while segs.len() > 200 {
-                segs.pop_front();
-            }
-        }
+        // The interviewer's whole turn (finals since the candidate last spoke, ≤30 s) is the question,
+        // so multi-sentence questions ("We use Redis. Why not Postgres?") aren't answered from the tail only.
+        let turn = rt
+            .segs
+            .lock()
+            .map(|mut segs| {
+                segs.push_back(Seg { speaker: d.speaker, text: d.text.clone(), at: Instant::now() });
+                while segs.len() > 200 {
+                    segs.pop_front();
+                }
+                let mut run: Vec<&str> = segs
+                    .iter()
+                    .rev()
+                    .take_while(|s| s.speaker == SpeakerChannel::Interviewer && s.at.elapsed() <= Duration::from_secs(30))
+                    .map(|s| s.text.as_str())
+                    .collect();
+                run.reverse();
+                run.join(" ")
+            })
+            .unwrap_or_else(|_| d.text.clone());
         if d.speaker == SpeakerChannel::Interviewer {
             if let Ok(mut p) = rt.partial.lock() {
                 p.clear();
             }
         }
-        let score = if d.speaker == SpeakerChannel::Interviewer { vad::question_score(&d.text) } else { 0.0 };
+        let score = if d.speaker == SpeakerChannel::Interviewer { vad::question_score(&d.text).max(vad::question_score(&turn)) } else { 0.0 };
         let is_q = score >= vad::QUESTION_THRESHOLD;
         let (sid, dd) = (rt.session.id.clone(), d.clone());
         let started = d.timestamp_ms - d.audio_latency_ms as i64;
-        let _ = state
-            .db
-            .call(move |c| {
-                c.execute(
-                    "INSERT INTO transcript_segments(session_id,speaker,text,confidence,is_question,started_ms,ended_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    rusqlite::params![sid, dd.speaker.as_str(), dd.text, dd.confidence, is_q as i32, started, dd.timestamp_ms],
-                )?;
-                Ok(())
-            })
-            .await;
         let auto = rt.status.lock().map(|s| s.auto_answer).unwrap_or(false);
-        let cooled = rt.last_auto.lock().map(|l| l.is_none_or(|t| t.elapsed() >= Duration::from_millis(2500))).unwrap_or(false);
-        if is_q && auto && cooled && !rt.triggers_paused.load(Ordering::Relaxed) {
-            if let Ok(mut l) = rt.last_auto.lock() {
-                *l = Some(Instant::now());
-            }
+        let fire = is_q && auto && turn != last_fired && !rt.triggers_paused.load(Ordering::Relaxed);
+        // Release the live lock before any await: persistence must never delay an answer.
+        drop(guard);
+        let db = state.db.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = db
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO transcript_segments(session_id,speaker,text,confidence,is_question,started_ms,ended_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        rusqlite::params![sid, dd.speaker.as_str(), dd.text, dd.confidence, is_q as i32, started, dd.timestamp_ms],
+                    )?;
+                    Ok(())
+                })
+                .await;
+        });
+        if fire {
+            last_fired = turn.clone();
             let speech_end = Instant::now().checked_sub(Duration::from_secs_f64(d.audio_latency_ms / 1000.0));
-            drop(guard);
-            let _ = answer(&app, "auto_q", None, Some(d.text.clone()), speech_end, Some(d.audio_latency_ms)).await;
+            // A clear question ends the turn sooner than an open request ("walk me through…") that may continue.
+            let hold = Duration::from_millis(if turn.trim_end().ends_with('?') { 600 } else { 900 });
+            let (app2, lat, started) = (app.clone(), d.audio_latency_ms, Arc::new(AtomicBool::new(false)));
+            let s2 = started.clone();
+            let h = tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(hold).await;
+                s2.store(true, Ordering::Relaxed);
+                if let Err(e) = answer(&app2, "auto_q", None, Some(turn), speech_end, Some(lat)).await {
+                    let _ = app2.emit("app:error", format!("auto-answer: {e:#}"));
+                }
+            });
+            pending = Some((h, started));
         }
     }
+}
+
+struct Snap {
+    session: LiveSession,
+    brief: Option<String>,
+    segs: Arc<Mutex<VecDeque<Seg>>>,
+    partial: Arc<Mutex<String>>,
+    history: Arc<Mutex<VecDeque<i16>>>,
+    screen: Arc<RwLock<ScreenContext>>,
+    spec: Arc<SpeculativeCache>,
+    stats: Vec<Arc<wasapi::AudioStats>>,
+    status: Arc<Mutex<LiveStatus>>,
+    qa: Arc<Mutex<VecDeque<(String, String)>>>,
 }
 
 const LIVE_PROMPT: &str = "You are a real-time technical walkthrough copilot. The user is the candidate/presenter defending \
 their own engineering work. Answer the interviewer's latest question with concise, speakable talking points: lead with a 1-sentence \
 direct answer, then 2-4 bullets with concrete specifics (design decision, trade-off, failure mode, numbers). Cite code as \
-`path:line` ONLY when it appears in the provided context. If context is missing, say what you'd check rather than inventing details. \
+`path:line` ONLY when it appears in the provided context; never invent project details. For questions beyond the project (languages, \
+libraries, system design, current versions or news), answer from live web search and your own knowledge and name the source site. \
 Keep it under 140 words. Markdown.";
 
 /// Build the prompt from transcript, screen OCR, (optional) vision snapshot and RAG, then stream it to the HUD.
 pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<String>, question: Option<String>, speech_end: Option<Instant>, stt_ms: Option<f64>) -> anyhow::Result<String> {
     let t_trigger = Instant::now();
     let state = app.state::<AppState>();
-    let guard = state.live.lock().await;
-    let rt = guard.as_ref().ok_or_else(|| anyhow::anyhow!("no live session"))?;
-    if let Some(prev) = rt.current_stream.lock().ok().and_then(|mut c| c.take()) {
-        crate::state::cancel_stream(app, Some(&prev));
-    }
+    // Snapshot the (Arc) handles and release the live lock at once: holding it across RAG/vision awaits
+    // stalled the transcript loop, which is what made live captions freeze while an answer was prepared.
+    let snap = {
+        let guard = state.live.lock().await;
+        let rt = guard.as_ref().ok_or_else(|| anyhow::anyhow!("no live session"))?;
+        if let Some(prev) = rt.current_stream.lock().ok().and_then(|mut c| c.take()) {
+            crate::state::cancel_stream(app, Some(&prev));
+        }
+        Snap {
+            session: rt.session.clone(),
+            brief: rt.brief.clone(),
+            segs: rt.segs.clone(),
+            partial: rt.partial.clone(),
+            history: rt.history.clone(),
+            screen: rt.screen.clone(),
+            spec: rt.spec.clone(),
+            stats: rt.stats.clone(),
+            status: rt.status.clone(),
+            qa: rt.qa.clone(),
+        }
+    };
+    let rt = &snap;
     let recent = |secs: u64| -> String {
         rt.segs
             .lock()
@@ -552,8 +668,21 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     if let Some(b) = &rt.brief {
         messages.push(ChatMessage::system(b.clone(), true)); // frozen, prompt-cached prefix
     }
+    let earlier = rt
+        .qa
+        .lock()
+        .map(|qa| {
+            let n = qa.len().saturating_sub(3);
+            qa.iter()
+                .skip(n)
+                .map(|(q, a)| format!("Q: {}\nA: {}", crate::workspace::engine::truncate(q, 300), crate::workspace::engine::truncate(a, 700)))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default();
     let user = format!(
-        "## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}\n\n## Retrieved project context\n{}\n\n## Question\n{}",
+        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}\n\n## Retrieved project context\n{}\n\n## Question\n{}",
+        if earlier.is_empty() { "(none)" } else { &earlier },
         recent(30),
         screen.window_title,
         crate::workspace::engine::truncate(&screen.text, 3000),
@@ -561,7 +690,8 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         q
     );
     messages.push(ChatMessage { role: "user".into(), content: user, cache_control: false, attachments: attachments.clone() });
-    let req = CompletionRequest { model: String::new(), messages, temperature: 0.3, max_tokens: 600, json_schema: None };
+    let web_query = state.settings().await.web_search.then(|| crate::llm::web::WebQuery::from_question(&q, false));
+    let req = CompletionRequest { model: String::new(), messages, temperature: 0.3, max_tokens: 600, json_schema: None, web_query };
 
     let session_id = rt.session.id.clone();
     let project_id = rt.session.project_id.clone();
@@ -570,6 +700,7 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     let jitter = rt.stats.first().map(|s| s.jitter_ms());
     let dropped: i64 = rt.stats.iter().map(|s| s.dropped_frames.load(Ordering::Relaxed) as i64).sum();
     let status = rt.status.clone();
+    let qa = rt.qa.clone();
     if let Ok(mut s) = status.lock() {
         s.answering = true;
         s.last_question = Some(q.clone());
@@ -586,6 +717,14 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         }
         emit_status(&app, &status);
         let Ok(o) = res else { return };
+        if !o.text.trim().is_empty() {
+            if let Ok(mut qa) = qa.lock() {
+                qa.push_back((q2.clone(), o.text.clone()));
+                while qa.len() > 6 {
+                    qa.pop_front();
+                }
+            }
+        }
         let mut ev = TelemetryEvent {
             session_id: Some(session_id.clone()),
             project_id,
@@ -612,7 +751,7 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
             collector::insert(c, &mut ev)?;
             c.execute(
                 "INSERT INTO live_answers(session_id,trigger_type,question,answer,provider,citations_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                rusqlite::params![session_id, trigger_s, q2, o.text, o.provider, serde_json::to_string(&citations).unwrap_or_default(), now_ms()],
+                rusqlite::params![session_id, trigger_s, q2, o.text, o.provider, serde_json::to_string(&citations.iter().chain(o.sources.iter().map(|w| &w.url)).collect::<Vec<_>>()).unwrap_or_default(), now_ms()],
             )?;
             Ok(())
         });
@@ -621,8 +760,11 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     let mut start_payload = start_payload;
     start_payload["handle_id"] = serde_json::json!(handle);
     let _ = app.emit("answer:start", start_payload);
-    if let Ok(mut c) = rt.current_stream.lock() {
-        *c = Some(handle.clone());
+    if let Some(live) = state.live.lock().await.as_ref() {
+        // Newest answer wins: if another started while this one was being prepared, stop it.
+        if let Some(old) = live.current_stream.lock().ok().and_then(|mut c| c.replace(handle.clone())) {
+            crate::state::cancel_stream(app, Some(&old));
+        }
     }
     Ok(handle)
 }
@@ -636,8 +778,13 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     }
     crate::state::cancel_stream(app, None);
     bootstrap::keep_awake(false);
+    // Hooks stay installed in the target processes but idle: `enabled` is cleared and the geometry
+    // is zeroed.  Removing detours live is riskier than leaving them as passthrough.
+    crate::win32::inject::stop();
+    crate::win32::capture::teardown();
     stealth::teardown();
     hotkeys::unregister(app);
+    crate::win32::set_live_priority(false);
     if let Some(w) = app.get_webview_window("overlay") {
         let _ = w.hide();
         let _ = w.set_ignore_cursor_events(false);
@@ -739,6 +886,7 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
     if let Some(o) = opacity {
         let o = o.clamp(0.2, 1.0);
         update_stealth(app, |s| s.opacity = o);
+        crate::win32::capture::set_alpha(o);
     }
     if let Some(hide) = panic_hide {
         if let Some(rt) = state.live.lock().await.as_ref() {
@@ -746,6 +894,7 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
         }
         if hide {
             overlay.hide()?;
+            crate::win32::capture::set_live(false);
             crate::state::cancel_stream(app, None);
         } else {
             let ok = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
@@ -755,6 +904,8 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
             });
             if ok || !state.settings().await.safety_autohide {
                 overlay.show()?;
+                publish_overlay_geometry(app);
+                crate::win32::capture::set_live(true);
             }
         }
         update_stealth(app, |s| s.panic_hidden = hide);
@@ -798,6 +949,23 @@ pub async fn status(app: &AppHandle) -> LiveStatus {
     }
 }
 
+/// Toggle HUD typing mode (see `stealth::set_typing`). Runs on the UI thread that owns the HWND.
+pub fn set_typing(app: &AppHandle, on: bool) -> anyhow::Result<()> {
+    let raw = app.state::<AppState>().overlay_hwnd.load(Ordering::Relaxed);
+    if raw == 0 {
+        anyhow::bail!("overlay not live");
+    }
+    let app2 = app.clone();
+    app.run_on_main_thread(move || {
+        if stealth::set_typing(raw, on) {
+            if let Some(w) = app2.get_webview_window("overlay") {
+                let _ = w.set_focus();
+            }
+        }
+    })?;
+    Ok(())
+}
+
 pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
     tauri::async_runtime::spawn(async move {
         use hotkeys::Action::*;
@@ -826,6 +994,18 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                 }
                 Cancel => {
                     crate::state::cancel_stream(&app, None);
+                }
+                Hud(cmd) => {
+                    let _ = app.emit("hud:command", cmd);
+                }
+                Reset => {
+                    crate::state::cancel_stream(&app, None);
+                    if let Some(rt) = app.state::<AppState>().live.lock().await.as_ref() {
+                        let _ = rt.qa.lock().map(|mut q| q.clear());
+                        let _ = rt.segs.lock().map(|mut s| s.clear());
+                        let _ = rt.partial.lock().map(|mut p| p.clear());
+                    }
+                    let _ = app.emit("hud:command", "reset");
                 }
             }
             Ok(())

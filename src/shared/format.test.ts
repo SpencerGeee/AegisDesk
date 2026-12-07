@@ -1,8 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { extractCitations, sideBySide, splitPatch } from "./format";
+import { extractCitations, sideBySide, splitBlocks, splitPatch } from "./format";
 import { EMPTY_STREAM, reduceToken } from "./ipc";
 
 describe("format helpers", () => {
+  it("splits streamed markdown into blocks, keeping fenced code whole", () => {
+    expect(splitBlocks("# A\n\n- x\n- y\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\ntail")).toEqual([
+      "# A",
+      "- x\n- y",
+      "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+      "tail",
+    ]);
+  });
+
   it("extracts file:line citations", () => {
     expect(extractCitations("see `src/db/mod.rs:12` and `a/b.ts:3-9` and `x`")).toEqual(["src/db/mod.rs:12", "a/b.ts:3-9"]);
   });

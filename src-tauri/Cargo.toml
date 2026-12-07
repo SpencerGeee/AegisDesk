@@ -84,6 +84,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",              # capture-hook shared page
+    "Win32_System_LibraryLoader",      # GetProcAddress for LoadLibraryW injection
+    "Win32_System_Diagnostics_ToolHelp", # process snapshot for the hook sweeper
+    "Win32_System_Diagnostics_Debug",  # WriteProcessMemory
     "Win32_Security",
     "Win32_Security_Credentials",
     "Media_Ocr",

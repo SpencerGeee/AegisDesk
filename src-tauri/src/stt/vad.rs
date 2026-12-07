@@ -74,7 +74,13 @@ fn silero_prob(session: &mut ort::session::Session, state: &mut [f32], context: 
 pub fn question_score(text: &str) -> f32 {
     let t = text.trim().to_lowercase();
     let words: Vec<&str> = t.split_whitespace().collect();
-    if words.len() <= 4 {
+    if words.len() <= 2 {
+        return 0.0;
+    }
+    // Acknowledgements and small talk never trigger, whatever their punctuation.
+    const SMALL: &[&str] = &["okay", "ok", "great", "cool", "thanks", "thank you", "sounds good", "makes sense", "got it", "nice", "perfect", "alright", "mm", "hmm", "yeah", "right", "can you hear me", "is that okay", "does that make sense", "how are you"];
+    let bare = t.trim_matches(|c: char| !c.is_alphanumeric());
+    if SMALL.iter().any(|s| bare == *s || (words.len() <= 5 && bare.starts_with(s) && !t.ends_with('?'))) {
         return 0.0;
     }
     const WH: &[&str] = &[
@@ -84,7 +90,9 @@ pub fn question_score(text: &str) -> f32 {
     const PROMPTS: &[&str] = &[
         "walk me through", "tell me", "explain", "describe", "talk about", "talk me through", "show me", "go over",
         "help me understand", "what if", "how would", "why did you", "how did you", "can you", "could you", "elaborate",
-        "what happens", "what are the trade", "how does", "how do you",
+        "what happens", "what are the trade", "how does", "how do you", "give me", "tell us", "compare",
+        "difference between", "pros and cons", "your approach", "your experience", "what would you", "how would you",
+        "how about", "any thoughts", "thoughts on", "design a", "write a",
     ];
     let mut s = 0.0f32;
     if t.ends_with('?') {
@@ -116,6 +124,12 @@ mod tests {
         assert!(question_score("so why did you pick sqlite over postgres") > QUESTION_THRESHOLD);
         assert!(question_score("Okay that sounds good to me thanks") < QUESTION_THRESHOLD);
         assert!(question_score("why?") == 0.0);
+        assert!(question_score("What's a mutex?") > QUESTION_THRESHOLD);
+        assert!(question_score("Compare REST and gRPC for this service") > QUESTION_THRESHOLD);
+        assert!(question_score("Tell us about your experience with Kafka") > QUESTION_THRESHOLD);
+        assert!(question_score("Okay great, thanks.") < QUESTION_THRESHOLD);
+        assert!(question_score("Does that make sense?") < QUESTION_THRESHOLD);
+        assert!(question_score("Can you hear me?") < QUESTION_THRESHOLD);
     }
 
     #[test]

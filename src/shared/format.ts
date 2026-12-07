@@ -58,3 +58,22 @@ export const ago = (t: number) => {
   const s = Math.round((Date.now() - t) / 1000);
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : new Date(t).toLocaleString();
 };
+
+/** Split markdown into top-level blocks (blank-line separated; fenced code kept whole). A streaming answer then only
+ * re-parses its last, still-growing block while finished blocks stay memoized (streamdown's trick, no dependency). */
+export function splitBlocks(md: string): string[] {
+  const out: string[] = [];
+  let cur: string[] = [];
+  let fence = false;
+  for (const line of md.split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    if (!fence && line.trim() === "") {
+      if (cur.length) out.push(cur.join("\n"));
+      cur = [];
+      continue;
+    }
+    cur.push(line);
+  }
+  if (cur.length) out.push(cur.join("\n"));
+  return out;
+}

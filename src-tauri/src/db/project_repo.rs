@@ -51,6 +51,21 @@ pub struct NewChunk {
     pub content: String,
 }
 
+/// Existing project for a repo path (case/slash-insensitive, as Windows paths are).
+pub fn find_by_repo(c: &Connection, repo_path: &str) -> anyhow::Result<Option<String>> {
+    let norm = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    let want = norm(repo_path);
+    let mut st = c.prepare("SELECT id, repo_path FROM projects WHERE repo_path IS NOT NULL ORDER BY created_at")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, p) = row?;
+        if norm(&p) == want {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 pub fn create_project(c: &Connection, name: &str, repo_path: Option<&str>) -> anyhow::Result<String> {
     let id = new_id();
     let now = now_ms();
@@ -164,26 +179,66 @@ pub fn record_file(c: &Connection, project_id: &str, path: &str, sha: &str) -> a
     Ok(())
 }
 
-/// Insert chunks + embeddings in one transaction. `embeddings` must align with `chunks`.
-pub fn insert_chunks(c: &mut Connection, project_id: &str, chunks: &[NewChunk], embeddings: &[Vec<f32>]) -> anyhow::Result<()> {
-    let tx = c.transaction()?;
+/// Insert chunks (+ optional aligned embeddings). No transaction of its own: callers batch many files in one.
+pub fn insert_chunks(c: &Connection, project_id: &str, chunks: &[NewChunk], embeddings: &[Vec<f32>]) -> anyhow::Result<()> {
     let now = now_ms();
+    let mut ins = c.prepare_cached(
+        "INSERT INTO chunks(chunk_uid,project_id,source_type,file_path,language,symbol_name,symbol_kind,
+            start_line,end_line,content_hash,content,token_estimate,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+    )?;
     for (i, ch) in chunks.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO chunks(chunk_uid,project_id,source_type,file_path,language,symbol_name,symbol_kind,
-                start_line,end_line,content_hash,content,token_estimate,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                new_id(), project_id, ch.source_type, ch.file_path, ch.language, ch.symbol_name, ch.symbol_kind,
-                ch.start_line, ch.end_line, ch.content_hash, ch.content, (ch.content.len() / 4) as i64, now
-            ],
-        )?;
+        ins.execute(params![
+            new_id(), project_id, ch.source_type, ch.file_path, ch.language, ch.symbol_name, ch.symbol_kind,
+            ch.start_line, ch.end_line, ch.content_hash, ch.content, (ch.content.len() / 4) as i64, now
+        ])?;
         if let Some(e) = embeddings.get(i) {
-            let rowid = tx.last_insert_rowid();
-            tx.execute(
+            c.execute(
                 "INSERT INTO chunks_vec(chunk_rowid, project_id, embedding) VALUES (?1,?2,?3)",
-                params![rowid, project_id, embedding_bytes(e)],
+                params![c.last_insert_rowid(), project_id, embedding_bytes(e)],
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// path -> sha256 for every indexed file of a project (one query instead of one per file).
+pub fn file_hashes(c: &Connection, project_id: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    Ok(c
+        .prepare("SELECT file_path, sha256 FROM indexed_files WHERE project_id=?1")?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Chunk rowids that still lack a vector (background backfill queue).
+pub fn unembedded_rowids(c: &Connection) -> anyhow::Result<Vec<i64>> {
+    Ok(c
+        .prepare("SELECT rowid FROM chunks WHERE rowid NOT IN (SELECT chunk_rowid FROM chunks_vec) ORDER BY rowid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// (rowid, project_id, embedding text) for the given chunks; deleted rowids are simply absent.
+pub fn chunk_embed_texts(c: &Connection, rowids: &[i64]) -> anyhow::Result<Vec<(i64, String, String)>> {
+    let mut q = c.prepare_cached(
+        "SELECT rowid, project_id, file_path || ' ' || coalesce(symbol_name,'') || char(10) || substr(content,1,1200) FROM chunks WHERE rowid=?1",
+    )?;
+    let mut out = Vec::with_capacity(rowids.len());
+    for id in rowids {
+        if let Some(row) = q.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// Store backfilled vectors, skipping chunks deleted (re-indexed) while the batch was embedding.
+pub fn insert_vectors(c: &mut Connection, rows: &[(i64, String, String)], embs: &[Vec<f32>]) -> anyhow::Result<()> {
+    let tx = c.transaction()?;
+    for ((rowid, pid, _), e) in rows.iter().zip(embs) {
+        let alive: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM chunks WHERE rowid=?1)", [rowid], |r| r.get(0))?;
+        if alive {
+            tx.execute("INSERT INTO chunks_vec(chunk_rowid, project_id, embedding) VALUES (?1,?2,?3)", params![rowid, pid, embedding_bytes(e)])?;
         }
     }
     tx.commit()?;
