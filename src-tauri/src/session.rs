@@ -1068,6 +1068,9 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                 Hud(cmd) => {
                     let _ = app.emit("hud:command", cmd);
                 }
+                // Hold-to-peek is handled entirely inside the hotkey layer (`peek::set`), so it never
+                // reaches the session dispatcher.  Nothing to do here.
+                Peek => {}
                 Reset => {
                     crate::state::cancel_stream(&app, None);
                     if let Some(rt) = app.state::<AppState>().live.lock().await.as_ref() {

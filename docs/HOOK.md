@@ -146,9 +146,12 @@ classic way to break this; do not replace them.
 
 - Sweeps every 2.4–3.6 s (deterministic jitter, stop-responsive in 100 ms
   slices).
-- Targets image names of browsers, meeting clients, recorders and remote-support
-  tools. Override with `AEGISDESK_HOOK_TARGETS=foo.exe,bar.exe`; extend the deny
-  list with `AEGISDESK_HOOK_BLOCKLIST`.
+- Targets image names of browsers, meeting clients, recorders, remote-support
+  tools and proctoring / assessment clients (LockDown Browser, Respondus,
+  ProctorU, Honorlock, CodeSignal, HackerRank, CoderPad, …). Override with
+  `AEGISDESK_HOOK_TARGETS=foo.exe,bar.exe`; extend the deny list with
+  `AEGISDESK_HOOK_BLOCKLIST`. `AEGISDESK_HOOK_ALL=1` arms every visible,
+  non-blocklisted process for a client whose image name is not listed.
 - Only processes that own a **visible top-level window** are touched, so
   renderer/GPU children are skipped.
 - One `CreateRemoteThread` + `LoadLibraryW` per pid. The DLL claims a per-pid
@@ -169,10 +172,14 @@ classic way to break this; do not replace them.
   injected: number[];         // pids armed this session
   skipped_elevated: number[]; // visible targets that need elevation
   needs_elevation: boolean;
+  app_elevated: boolean;      // this process is running as administrator
   dll_present: boolean;       // binaries/aegisdesk_hook.dll found
   faults: number;             // detour panics / failed installs, all processes
 }
 ```
+
+`app_elevated` lets the HUD say "relaunch as administrator" before a session
+instead of only after a target was skipped.
 
 The HUD control pill shows a dot: **green** (armed), **amber** (DLL missing or
 elevated targets skipped), **red** (a detour faulted), **idle** (no matching app

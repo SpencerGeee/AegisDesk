@@ -120,3 +120,37 @@
   border: 1px solid rgb(236 231 224 / 0.1);
   box-shadow: 0 12px 32px -14px rgb(0 0 0 / 0.6);
 }
+
+/* Code blocks need to be legible at HUD scale and must not blow out the card. */
+.prose-hud pre {
+  margin: 0.5rem 0;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.prose-hud pre code {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: pre;
+}
+.prose-hud :not(pre) > code {
+  padding: 0 0.25em;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 0.92em;
+}
+.prose-hud table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.prose-hud th,
+.prose-hud td {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0.2rem 0.35rem;
+  text-align: left;
+}

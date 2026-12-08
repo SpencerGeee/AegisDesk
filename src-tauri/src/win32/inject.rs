@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::{
     CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenProcess, WaitForSingleObject, LPTHREAD_START_ROUTINE, PROCESS_CREATE_THREAD,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
+use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
 
 use crate::win32::capture;
@@ -40,6 +41,9 @@ pub struct HookStatus {
     /// Visible targets that could not be opened (usually because they are elevated).
     pub skipped_elevated: Vec<u32>,
     pub needs_elevation: bool,
+    /// True when this process itself is elevated.  An unelevated app cannot inject into an elevated
+    /// client, so the pill warns before a session rather than after.
+    pub app_elevated: bool,
     pub dll_present: bool,
     /// Panics observed inside a detour (fault page, all processes).
     pub faults: u32,
@@ -52,6 +56,10 @@ static DLL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn status() -> &'static Mutex<HookStatus> {
     STATUS.get_or_init(|| Mutex::new(HookStatus::default()))
+}
+
+fn elevated() -> bool {
+    unsafe { IsUserAnAdmin().as_bool() }
 }
 
 /// Start the jittered injection sweep.  Idempotent; the worker exits on `stop()`.
@@ -99,13 +107,14 @@ pub fn dll_present() -> bool {
 pub fn sweep() -> HookStatus {
     let mut s = status().lock().map(|s| s.clone()).unwrap_or_default();
     s.dll_present = dll_path().is_some();
+    s.app_elevated = elevated();
     s.faults = capture::faults();
     s
 }
 
 fn sweep_once() -> anyhow::Result<()> {
     let dll = dll_path();
-    let mut next = HookStatus { dll_present: dll.is_some(), faults: capture::faults(), ..Default::default() };
+    let mut next = HookStatus { dll_present: dll.is_some(), app_elevated: elevated(), faults: capture::faults(), ..Default::default() };
     if dll.is_none() {
         publish(next);
         return Ok(());
@@ -113,6 +122,7 @@ fn sweep_once() -> anyhow::Result<()> {
     let dll = dll.expect("checked above");
     let targets = targets();
     let blocklist = blocklist();
+    let all = all_visible();
     let visible = visible_pids();
     let me = std::process::id();
     let mut injected: HashSet<u32> = status().lock().map(|s| s.injected.iter().copied().collect()).unwrap_or_default();
@@ -127,7 +137,8 @@ fn sweep_once() -> anyhow::Result<()> {
     while first {
         let pid = entry.th32ProcessID;
         let name = exe_name(&entry);
-        if pid != 0 && pid != me && visible.contains(&pid) && targets.contains(&name) && !blocklist.contains(&name) && !injected.contains(&pid) {
+        let wanted = all || targets.contains(&name);
+        if pid != 0 && pid != me && visible.contains(&pid) && wanted && !blocklist.contains(&name) && !injected.contains(&pid) {
             match inject(pid, dll) {
                 Ok(()) => {
                     tracing::info!("capture hook injected into {name} ({pid})");
@@ -163,8 +174,15 @@ fn exe_name(entry: &PROCESSENTRY32W) -> String {
     String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase()
 }
 
-/// Default target set: browsers, meeting clients, recorders and remote-support tools that can be
-/// injected without PPL tricks.  `AEGISDESK_HOOK_TARGETS` replaces the list (comma separated).
+/// `AEGISDESK_HOOK_ALL=1` arms every visible non-blocklisted process instead of the curated list.
+/// Useful on an unfamiliar proctoring client whose image name is not in the list below.
+fn all_visible() -> bool {
+    std::env::var("AEGISDESK_HOOK_ALL").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
+/// Default target set: browsers, meeting clients, recorders, remote-support tools and the
+/// proctoring / assessment clients that render their own windows.  `AEGISDESK_HOOK_TARGETS`
+/// replaces the list (comma separated).
 fn targets() -> HashSet<String> {
     if let Ok(raw) = std::env::var("AEGISDESK_HOOK_TARGETS") {
         let custom: HashSet<String> = raw.split(',').map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()).collect();
@@ -173,12 +191,15 @@ fn targets() -> HashSet<String> {
         }
     }
     [
+        // browsers
         "chrome.exe",
         "msedge.exe",
         "brave.exe",
         "firefox.exe",
         "opera.exe",
         "vivaldi.exe",
+        "iexplore.exe",
+        // meeting / call clients
         "zoom.exe",
         "teams.exe",
         "ms-teams.exe",
@@ -186,16 +207,58 @@ fn targets() -> HashSet<String> {
         "discord.exe",
         "webex.exe",
         "webexmta.exe",
+        "gotomeeting.exe",
+        "bluejeans.exe",
+        "ringcentral.exe",
+        // recorders / screen tools
         "obs64.exe",
         "obs32.exe",
         "sharex.exe",
         "snippingtool.exe",
         "screenclippinghost.exe",
         "gamebar.exe",
+        "camtasia.exe",
+        "snagit32.exe",
+        "snagit64.exe",
+        "loom.exe",
+        "bandicam.exe",
+        "fraps.exe",
+        // remote support
         "anydesk.exe",
         "teamviewer.exe",
         "rustdesk.exe",
         "parsec.exe",
+        "mstsc.exe",
+        "logmeinrescue.exe",
+        // proctoring / lockdown / assessment clients
+        "lockdowndbrowser.exe",
+        "respondus.exe",
+        "securebrowser.exe",
+        "safeexambrowser.exe",
+        "examsoft.exe",
+        "examplify.exe",
+        "proctoru.exe",
+        "guardian.exe",
+        "proctorio.exe",
+        "honorlock.exe",
+        "examity.exe",
+        "psionline.exe",
+        "kryterion.exe",
+        "proproctor.exe",
+        "mettl.exe",
+        "italent.exe",
+        "hirepro.exe",
+        "amcat.exe",
+        "shl.exe",
+        "codility.exe",
+        "coderpad.exe",
+        "hackerrank.exe",
+        "codesignal.exe",
+        "testgorilla.exe",
+        "talentlyft.exe",
+        "hackerearth.exe",
+        "qualified.exe",
+        "codingame.exe",
     ]
     .into_iter()
     .map(String::from)
@@ -395,6 +458,7 @@ mod tests {
         std::env::remove_var("AEGISDESK_HOOK_TARGETS");
         let t = targets();
         assert!(t.contains("chrome.exe"));
+        assert!(t.contains("lockdowndbrowser.exe"));
         assert!(t.iter().all(|n| n.ends_with(".exe")));
     }
 
@@ -402,5 +466,13 @@ mod tests {
     fn normalize_adds_extension() {
         assert_eq!(normalize_exe("OBS64"), "obs64.exe");
         assert_eq!(normalize_exe("obs64.exe"), "obs64.exe");
+    }
+
+    #[test]
+    fn proctoring_clients_are_never_blocked() {
+        let b = blocklist();
+        for name in ["lockdowndbrowser.exe", "proctoru.exe", "honorlock.exe", "guardian.exe"] {
+            assert!(!b.contains(name));
+        }
     }
 }

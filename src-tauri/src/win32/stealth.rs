@@ -7,27 +7,33 @@
 //!
 //! * every installed top-level HWND is tracked;
 //! * a WinEvent hook asks for a re-assert on foreground / desktop switch / destroy;
-//! * a 700 ms watchdog re-asserts even if the hook is missed;
+//! * a 700 ms watchdog in `session.rs` re-asserts even if the hook is missed;
+//! * a foreground change also re-asserts `HWND_TOPMOST` (debounced) so fullscreen test clients,
+//!   proctoring kiosks and other always-on-top windows cannot bury the HUD;
 //! * re-asserts run on a worker thread, never on the WebView2 UI thread;
 //! * `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE` unless the HUD is in interactive typing mode.
 //!
 //! Legacy BitBlt/PrintWindow capture is intentionally out of scope; see `docs/STEALTH.md`.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindow, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const SUBCLASS_ID: usize = 0xAE61;
+/// A foreground change can fire many times in a burst (alt-tab storms, app switches inside a
+/// kiosk).  Re-asserting `HWND_TOPMOST` costs a z-order pass per window, so coalesce.
+const TOPMOST_DEBOUNCE_MS: u64 = 1200;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StealthStatus {
@@ -49,6 +55,7 @@ static RECOVER: OnceLock<Mutex<Option<RecoverFn>>> = OnceLock::new();
 static INTERACTIVE: AtomicBool = AtomicBool::new(false);
 static REASSERTING: AtomicBool = AtomicBool::new(false);
 static PREV_FG: AtomicIsize = AtomicIsize::new(0);
+static LAST_TOPMOST: AtomicU64 = AtomicU64::new(0);
 
 fn registry() -> &'static Mutex<Vec<isize>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
@@ -151,6 +158,32 @@ pub fn assert_affinity(raw: isize) -> bool {
     assert_one(raw)
 }
 
+/// Re-assert `HWND_TOPMOST` on every tracked window.  Debounced: a foreground burst collapses into
+/// one z-order pass.  Without this, a fullscreen or topmost client (proctoring kiosks, LockDown
+/// Browser, exclusive test players) can sit above the HUD after it takes foreground.
+fn reassert_topmost() {
+    let now = unsafe { GetTickCount64() };
+    let last = LAST_TOPMOST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < TOPMOST_DEBOUNCE_MS {
+        return;
+    }
+    LAST_TOPMOST.store(now, Ordering::Relaxed);
+    for raw in targets() {
+        if is_window(raw) {
+            unsafe {
+                let _ = SetWindowPos(hwnd(raw), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+    }
+}
+
+/// Force the HUD back to the top of the z-order immediately, ignoring the debounce.  Used by the
+/// peek path right before it paints, so the HUD is visible the instant the key goes down.
+pub fn bring_to_front() {
+    LAST_TOPMOST.store(0, Ordering::Relaxed);
+    reassert_topmost();
+}
+
 /// Re-assert on a dedicated worker.  The WinEvent callback and the UI thread must never block on
 /// `SetWindowDisplayAffinity` retries.
 fn request_reassert() {
@@ -187,6 +220,8 @@ pub fn install(raw: isize, on_recover: impl Fn(bool) + Send + Sync + 'static) ->
     }
     apply_styles(h);
     let _ = unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) };
+    LAST_TOPMOST.store(0, Ordering::Relaxed);
+    reassert_topmost();
     verify(raw)
 }
 
@@ -246,6 +281,7 @@ pub fn teardown() {
     }
     PREV_FG.store(0, Ordering::Relaxed);
     INTERACTIVE.store(false, Ordering::SeqCst);
+    LAST_TOPMOST.store(0, Ordering::Relaxed);
 }
 
 fn start_hooks() {
@@ -275,6 +311,10 @@ unsafe extern "system" fn win_event_proc(_hook: HWINEVENTHOOK, event: u32, h: HW
             g.retain(|x| *x != raw);
         }
     }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        // Cheap, no Win32 calls on the blocked path: reads two atomics and returns.
+        reassert_topmost();
+    }
     request_reassert();
 }
 
@@ -303,6 +343,9 @@ unsafe extern "system" fn subclass_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
 mod tests {
     use super::*;
 
+    /// These tests share process-wide state (registry, debounce stamp), so serialize them.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn invalid_handle_is_not_a_target() {
         assert!(!assert_affinity(0));
@@ -310,8 +353,17 @@ mod tests {
 
     #[test]
     fn teardown_is_idempotent() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         teardown();
         teardown();
         assert!(targets().is_empty());
+    }
+
+    #[test]
+    fn topmost_debounce_is_armed() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        LAST_TOPMOST.store(0, Ordering::Relaxed);
+        reassert_topmost();
+        assert!(LAST_TOPMOST.load(Ordering::Relaxed) > 0);
     }
 }

@@ -1,14 +1,18 @@
-import { useEffect } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import StreamMarkdown from "../../shared/StreamMarkdown";
-import { useLlmStream } from "../../shared/ipc";
+import { useEvent, useLlmStream } from "../../shared/ipc";
 import { extractCitations, ms, usd } from "../../shared/format";
+import { copyText } from "../../shared/live-actions";
 import { useShallow } from "zustand/react/shallow";
 import { useLive } from "../../shared/stores/live";
 
 export const KEYS: [string, string][] = [
   ["Ctrl ⇧ Space", "Answer"],
   ["Ctrl ⇧ Enter", "Ask (type)"],
+  ["Ctrl ⇧ C", "Copy answer"],
+  ["Ctrl ⇧ A", "Auto-solve"],
+  ["Alt `", "Peek (hold)"],
   ["Ctrl ⇧ S", "Vision"],
   ["Ctrl ⇧ O", "Read screen"],
   ["Ctrl ⇧ H", "Hide"],
@@ -16,18 +20,24 @@ export const KEYS: [string, string][] = [
   ["Ctrl ⇧ Arrows", "Move"],
   ["Alt ⇧ ↑ ↓", "Scroll answer"],
   ["Alt ⇧ ← →", "Prev / next"],
+  ["Ctrl ⇧ N", "Show/hide notices"],
   ["Ctrl ⇧ R", "Reset session"],
   ["Ctrl ⇧ Q", "Restore tray"],
   ["Esc", "Stop answer"],
 ];
 
-const navBtn = "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
+const navBtn =
+  "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
+
+/** Answers are glanceable, not documents.  Clip what is rendered and keep the rest copyable. */
+const CLAMP = 2600;
 
 export default function AnswerStreamCard() {
   const { answer, handleId, lastSpan, past, view } = useLive(
     useShallow((s) => ({ answer: s.answer, handleId: s.handleId, lastSpan: s.lastSpan, past: s.past, view: s.view })),
   );
   const s = useLlmStream(handleId);
+  const [copied, setCopied] = useState(false);
 
   // Archive the live answer once it finishes so it can be revisited after the next one replaces it.
   useEffect(() => {
@@ -36,24 +46,53 @@ export default function AnswerStreamCard() {
     }
   }, [s.done, s.error, s.text, s.sources, handleId, answer]);
 
+  const old = view !== null ? past[view] : null;
+  const full = old ? old.text : s.text;
+
+  const doCopy = async () => {
+    if (!full) return;
+    try {
+      await copyText(full);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      try {
+        await navigator.clipboard.writeText(full);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      } catch {
+        /* nothing else to try */
+      }
+    }
+  };
+
+  // Global hotkey lands here rather than in the parent so the copy never needs prop drilling.
+  useEvent("hud:command", (cmd) => {
+    if (cmd === "copy_answer") void doCopy();
+  });
+
   if (!answer && !past.length) return null;
 
-  const old = view !== null ? past[view] : null;
   const question = old?.question ?? answer?.question ?? "";
-  const text = old ? old.text : s.text;
   const sources = old ? old.sources : s.sources;
-  const cites = [...new Set([...extractCitations(text), ...(old?.citations ?? answer?.citations ?? []).slice(0, 4)])];
+  const cites = [...new Set([...extractCitations(full), ...(old?.citations ?? answer?.citations ?? []).slice(0, 4)])];
   const streaming = !old && !s.done && !s.error;
   const liveSlot = past.length - (past.at(-1)?.handleId === handleId ? 1 : 0);
   const pos = view ?? liveSlot;
   const total = Math.max(liveSlot + (answer ? 1 : 0), past.length);
   const { step } = useLive.getState();
+  const shown = full.length > CLAMP ? `${full.slice(0, CLAMP)}…` : full;
 
   return (
     <div className="flex flex-col px-3.5 py-2.5">
       <div className="mb-2 flex items-start gap-2 text-[12px] leading-snug text-warn/90">
         <span className="mt-px shrink-0 text-[10px] font-semibold uppercase tracking-[0.06em] text-warn">Q</span>
         <span className="line-clamp-2 flex-1">{question}</span>
+        {full && (
+          <button className={navBtn} aria-label="Copy answer" title="Copy answer (Ctrl+Shift+C)" onClick={doCopy}>
+            {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+          </button>
+        )}
         {total > 1 && (
           <span className="flex shrink-0 items-center gap-0.5 text-zinc-500" title="Answer history (Alt+Shift+Left/Right)">
             <button className={navBtn} aria-label="Previous answer" disabled={pos === 0} onClick={() => step(-1)}>
@@ -70,11 +109,11 @@ export default function AnswerStreamCard() {
       </div>
       <div
         id="hud-answer"
-        className={`prose-hud max-h-[340px] overflow-y-auto scroll-thin text-[14px] leading-[1.55] text-ink ${streaming && text ? "caret-blink" : ""}`}
+        className={`prose-hud max-h-[340px] overflow-y-auto scroll-thin text-[14px] leading-[1.55] text-ink ${streaming && full ? "caret-blink" : ""}`}
         style={{ contain: "content" }}
       >
-        {text ? (
-          <StreamMarkdown text={text} />
+        {shown ? (
+          <StreamMarkdown text={shown} />
         ) : (
           !s.error && (
             <div className="flex flex-col gap-2 pt-1" aria-busy="true">
@@ -89,7 +128,9 @@ export default function AnswerStreamCard() {
       {cites.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-1">
           {cites.map((c) => (
-            <span key={c} className="max-w-full truncate rounded-[5px] border border-accent/25 bg-accent/[0.08] px-1.5 py-px font-mono text-[10px] text-accent">{c}</span>
+            <span key={c} className="max-w-full truncate rounded-[5px] border border-accent/25 bg-accent/[0.08] px-1.5 py-px font-mono text-[10px] text-accent">
+              {c}
+            </span>
           ))}
         </div>
       )}
@@ -104,10 +145,15 @@ export default function AnswerStreamCard() {
       )}
       {!old && s.done && lastSpan && (
         <div className="tnum mt-2 flex flex-wrap gap-x-3 font-mono text-[10px] text-zinc-500">
-          <span>TTFT <span className={(lastSpan.end_to_end_ttft_ms ?? Infinity) < 1000 ? "text-ok" : "text-warn"}>{ms(lastSpan.end_to_end_ttft_ms)}</span></span>
+          <span>
+            TTFT{" "}
+            <span className={(lastSpan.end_to_end_ttft_ms ?? Infinity) < 1000 ? "text-ok" : "text-warn"}>{ms(lastSpan.end_to_end_ttft_ms)}</span>
+          </span>
           <span>LLM {ms(lastSpan.llm_ttft_ms)}</span>
           <span>{s.provider}</span>
-          <span>{lastSpan.cached_tokens}/{lastSpan.input_tokens} cached</span>
+          <span>
+            {lastSpan.cached_tokens}/{lastSpan.input_tokens} cached
+          </span>
           <span>{usd(lastSpan.estimated_cost_usd)}</span>
         </div>
       )}

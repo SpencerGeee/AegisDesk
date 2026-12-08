@@ -1,24 +1,28 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { AlertTriangle } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api, useEvent } from "../shared/ipc";
+import { readSolve, SOLVE_PROMPT, triggerAnswer, writeSolve } from "../shared/live-actions";
 import { useLive } from "../shared/stores/live";
 import AnswerStreamCard, { KEYS } from "./components/AnswerStreamCard";
 import AskBar from "./components/AskBar";
 import ControlPill from "./components/ControlPill";
 import LiveTranscriptStrip from "./components/LiveTranscriptStrip";
+import { useSolve } from "./useSolve";
 
 export const HUD_WIDTH = 560;
 
 function Notices() {
   const { status, hook } = useLive(useShallow((s) => ({ status: s.status, hook: s.hook })));
   const local = Object.values(status?.stt_backend ?? {}).includes("whisper_sidecar");
+  const elevated = !!hook?.app_elevated;
   const notes = [
     local && "Captions are running on local Whisper (slow on this PC). Add a Deepgram key in Settings → Keys for instant live captions.",
     status?.stt_error && `Speech: ${status.stt_error}`,
     status?.ocr === "unavailable" && "Screen reading needs a Windows OCR language pack.",
     hook && !hook.dll_present && "Capture hook DLL missing: GDI/DXGI capture will see the HUD.",
+    hook && !elevated && hook.needs_elevation && "Capture hook skipped an elevated app — relaunch AegisDesk as administrator.",
     ...(status?.hotkey_errors ?? []).map((e) => `Hotkey unavailable: ${e}`),
   ].filter(Boolean) as string[];
   if (!notes.length) return null;
@@ -35,7 +39,6 @@ function Notices() {
 }
 
 export default function OverlayApp() {
-  // Root subscribes to coarse flags only; setters are stable. Deltas re-render just the component that shows them.
   const { opacity, hasTalk, hasAnswer } = useLive(
     useShallow((s) => ({
       opacity: s.stealth?.opacity ?? 0.88,
@@ -47,7 +50,22 @@ export default function OverlayApp() {
   const [ask, setAsk] = useState(false);
   const [talk, setTalk] = useState(false);
   const [keys, setKeys] = useState(false);
+  const [solve, setSolve] = useState(readSolve);
+  const [notices, setNotices] = useState(true);
   const box = useRef<HTMLDivElement>(null);
+
+  const fire = useCallback((text: string) => {
+    void triggerAnswer("ocr_only", `${SOLVE_PROMPT}\n\nScreen text:\n${text.slice(0, 2500)}`);
+  }, []);
+  const { observe } = useSolve({ enabled: solve, onFire: fire });
+
+  const toggleSolve = useCallback(() => {
+    setSolve((v) => {
+      const next = !v;
+      writeSolve(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     api.overlayStatus().then((s) => {
@@ -92,13 +110,22 @@ export default function OverlayApp() {
   useEvent("hook:status", setHook);
   useEvent("session:status", setStatus);
   useEvent("stt:transcript", onTranscript);
-  useEvent("screen:context", setScreen);
+  useEvent("screen:context", (ctx) => {
+    setScreen(ctx);
+    observe(ctx);
+  });
   useEvent("answer:start", (a) => startAnswer(a, a.handle_id));
   useEvent("telemetry:span", setSpan);
   useEvent("hud:command", (cmd) => {
     switch (cmd) {
       case "focus_ask":
         openAsk();
+        break;
+      case "toggle_solve":
+        toggleSolve();
+        break;
+      case "toggle_notices":
+        setNotices((n) => !n);
         break;
       case "scroll_up":
       case "scroll_down":
@@ -118,7 +145,14 @@ export default function OverlayApp() {
   const panel = hasTalk || hasAnswer || ask || keys;
   return (
     <div ref={box} className="flex w-full flex-col items-center gap-2 p-1.5 text-ink" style={{ ["--hud-opacity" as string]: String(opacity) }}>
-      <ControlPill onAsk={openAsk} onKeys={() => setKeys((k) => !k)} />
+      <ControlPill
+        onAsk={openAsk}
+        onKeys={() => setKeys((k) => !k)}
+        solve={solve}
+        onSolve={toggleSolve}
+        notices={notices}
+        onNotices={() => setNotices((n) => !n)}
+      />
       {panel && (
         <div className="hud-surface w-full overflow-hidden rounded-[18px]" style={{ contain: "content" }}>
           {(hasTalk || !hasAnswer) && <LiveTranscriptStrip open={talk} onToggle={() => setTalk((t) => !t)} />}
@@ -134,7 +168,7 @@ export default function OverlayApp() {
           )}
           <AnswerStreamCard />
           <AskBar onDone={() => !hasAnswer && setAsk(false)} />
-          <Notices />
+          {notices && <Notices />}
         </div>
       )}
     </div>

@@ -76,6 +76,11 @@ failure, not a hook failure.
 - Re-asserts from a coalesced worker thread, never from the UI thread or the
   WinEvent callback.
 - 700 ms watchdog in `session.rs`; the hook handles the fast path.
+- Subclasses the top-level `WndProc` and re-requests a reconcile on
+  `WM_DWMCOMPOSITIONCHANGED`, `WM_DISPLAYCHANGE` and `WM_DPICHANGED`.
+- A foreground change also re-asserts `HWND_TOPMOST` (1200 ms debounce), so a
+  fullscreen test client or kiosk cannot bury the HUD. `bring_to_front()`
+  bypasses the debounce for peek.
 - Uses `SWP_FRAMECHANGED` when `WS_EX_TOOLWINDOW` / `WS_EX_NOACTIVATE` changes.
 - Returns `MA_NOACTIVATE` from `WM_MOUSEACTIVATE` unless interactive typing mode
   is on; interactive mode is entered only by the ask box.
@@ -93,10 +98,24 @@ failure, not a hook failure.
 
 ### Hotkeys and OCR
 
-- `Ctrl+Shift+T`, `Ctrl+Shift+O`, and `Ctrl+Shift+S` fall back to
-  `Ctrl+Alt+T/O/S` when a browser or other process already owns the primary
-  combination.
+- `Ctrl+Shift+T`, `Ctrl+Shift+O`, `Ctrl+Shift+S`, `Ctrl+Shift+C`,
+  `Ctrl+Shift+A`, `Ctrl+Shift+N` and `Alt+\`` fall back to `Ctrl+Alt+…` when a
+  browser or other process already owns the primary combination.
+- HUD-side keys (`Ctrl+Shift+C` copy, `Ctrl+Shift+A` auto-solve,
+  `Ctrl+Shift+N` notices, `Alt+Shift+arrows` scroll/history) are emitted as
+  `hud:command` events; they never go through the session dispatcher.
 - OCR period is jittered across 2.7–3.3 s instead of a fixed 3.000 s pulse.
+
+### Hold-to-peek (`peek.rs`)
+
+- `Alt+\`` shows the HUD on key down and hides it on key up. Peek asserts
+  capture exclusion, forces `HWND_TOPMOST`, shows with `SW_SHOWNOACTIVATE`,
+  re-arms the capture page, and hides after an 8 s idle timeout if the release
+  event is missed.
+- Peek is a momentary surface, not a panic-hide toggle: it never cancels the
+  in-flight answer and never leaves the HUD up.
+- Copies from the HUD go through `clipboard.rs` (`CF_UNICODETEXT`), because
+  `navigator.clipboard` rejects writes while the overlay is unfocused.
 
 ### Capture hook (`capture.rs`, `hud_capture.rs`, `inject.rs`, `capture-hook/`)
 

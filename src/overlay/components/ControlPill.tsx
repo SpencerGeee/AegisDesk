@@ -1,7 +1,25 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Camera, EyeOff, Keyboard, Lock, LockOpen, MessageSquare, MoreHorizontal, MousePointerClick, Power, RotateCcw, ScanText, Sparkles, Zap } from "lucide-react";
+import {
+  BellOff,
+  Camera,
+  Eye,
+  EyeOff,
+  Keyboard,
+  Lock,
+  LockOpen,
+  MessageSquare,
+  MoreHorizontal,
+  MousePointerClick,
+  Power,
+  RotateCcw,
+  ScanText,
+  Sparkles,
+  Wand2,
+  Zap,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../../shared/ipc";
+import { setPeek } from "../../shared/live-actions";
 import { useLive } from "../../shared/stores/live";
 
 const ease = "transition-[background-color,color,filter,transform] duration-150 ease-[cubic-bezier(0.32,0.72,0,1)] active:scale-[0.96]";
@@ -32,12 +50,21 @@ function Timer({ since }: { since: number | undefined }) {
     return () => clearInterval(t);
   }, []);
   const s = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
-  return <span className="tnum font-mono text-[11.5px] text-zinc-50/60">{`${Math.floor(s / 60)}`.padStart(2, "0")}:{`${s % 60}`.padStart(2, "0")}</span>;
+  return (
+    <span className="tnum font-mono text-[11.5px] text-zinc-50/60">
+      {`${Math.floor(s / 60)}`.padStart(2, "0")}:{`${s % 60}`.padStart(2, "0")}
+    </span>
+  );
 }
 
 function Item({ icon, label, kbd, onClick, danger }: { icon: ReactNode; label: string; kbd?: string; onClick: () => void; danger?: boolean }) {
   return (
-    <button onClick={onClick} className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] ${ease} ${danger ? "text-err-soft hover:bg-err/15" : "text-zinc-50/80 hover:bg-white/[0.07]"}`}>
+    <button
+      onClick={onClick}
+      className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] ${ease} ${
+        danger ? "text-err-soft hover:bg-err/15" : "text-zinc-50/80 hover:bg-white/[0.07]"
+      }`}
+    >
       <span className="text-zinc-50/50">{icon}</span>
       <span className="flex-1">{label}</span>
       {kbd && <kbd className="font-sans text-[10.5px] text-zinc-50/35">{kbd}</kbd>}
@@ -45,12 +72,27 @@ function Item({ icon, label, kbd, onClick, danger }: { icon: ReactNode; label: s
   );
 }
 
-/** Cluely-style floating control bar: live dot + timer, Ask, Answer, Auto, Hide, and a "more" menu. Drag anywhere on it. */
-export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKeys: () => void }) {
+export default function ControlPill({
+  onAsk,
+  onKeys,
+  solve,
+  onSolve,
+  notices,
+  onNotices,
+}: {
+  onAsk: () => void;
+  onKeys: () => void;
+  solve: boolean;
+  onSolve: () => void;
+  notices: boolean;
+  onNotices: () => void;
+}) {
   const { stealth, status, hook } = useLive(useShallow((s) => ({ stealth: s.stealth, status: s.status, hook: s.hook })));
   const [menu, setMenu] = useState(false);
+  const [peeking, setPeeking] = useState(false);
   const locked = !!stealth?.excluded_from_capture;
   const answering = !!status?.answering;
+  const elevated = !!hook?.app_elevated;
   // Spec: injected non-empty = green, elevation skips = warn, any detour/installation fault = red.
   const hookTone = !hook
     ? "idle"
@@ -74,15 +116,20 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
           : hook.dll_present
             ? "Capture hook ready; no matching capture app is running"
             : "Capture hook DLL not built — run scripts/build-hook.ps1";
-  const hookDot = {
-    green: "bg-ok",
-    warn: "bg-warn",
-    red: "bg-err",
-    idle: "bg-white/25",
-  }[hookTone];
+  const hookDot = { green: "bg-ok", warn: "bg-warn", red: "bg-err", idle: "bg-white/25" }[hookTone];
   const run = (f: () => unknown) => () => {
     setMenu(false);
     void f();
+  };
+
+  const peek = async () => {
+    const next = !peeking;
+    setPeeking(next);
+    try {
+      await setPeek(next);
+    } catch {
+      setPeeking(false);
+    }
   };
 
   return (
@@ -105,11 +152,18 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
         <Btn accent title="Answer what was just said (Ctrl+Shift+Space)" onClick={() => api.triggerAnswer("manual_audio")}>
           <Sparkles size={13} /> Answer
         </Btn>
-        <Btn title={`Auto-answer when they finish a question: ${status?.auto_answer ? "on" : "off"}`} on={!!status?.auto_answer} onClick={() => api.setAutoAnswer(!status?.auto_answer)}>
+        <Btn
+          title={`Auto-answer when they finish a question: ${status?.auto_answer ? "on" : "off"}`}
+          on={!!status?.auto_answer}
+          onClick={() => api.setAutoAnswer(!status?.auto_answer)}
+        >
           <Zap size={13} /> Auto
         </Btn>
-        <Btn title="Hide (Ctrl+Shift+H to bring back)" onClick={() => api.setStealth({ panicHide: true })}>
-          <EyeOff size={13} />
+        <Btn title={`Auto-solve from screen text (silent tests): ${solve ? "on" : "off"} (Ctrl+Shift+A)`} on={solve} onClick={onSolve}>
+          <Wand2 size={13} /> Solve
+        </Btn>
+        <Btn title="Peek: show only while held (Alt+`)" on={peeking} onClick={peek}>
+          {peeking ? <Eye size={13} /> : <EyeOff size={13} />}
         </Btn>
         <span className={`size-1.5 rounded-full ${hookDot}`} title={hookTip} aria-label={hookTip} />
         <span
@@ -128,6 +182,7 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
           <Item icon={<Camera size={13} />} label="Answer from screenshot" kbd="Ctrl ⇧ S" onClick={run(() => api.triggerAnswer("vision_shot"))} />
           <Item icon={<ScanText size={13} />} label={`Read screen (OCR ${status?.ocr ?? "…"})`} kbd="Ctrl ⇧ O" onClick={run(() => api.forceOcr())} />
           <Item icon={<MousePointerClick size={13} />} label="Click-through" kbd="Ctrl ⇧ T" onClick={run(() => api.setStealth({ clickThrough: true }))} />
+          <Item icon={<BellOff size={13} />} label={`Notices: ${notices ? "shown" : "hidden"}`} kbd="Ctrl ⇧ N" onClick={run(onNotices)} />
           {!locked && <Item icon={<Lock size={13} />} label="Re-lock capture exclusion" onClick={run(() => api.setStealth({ panicHide: false }))} />}
           <Item icon={<Keyboard size={13} />} label="Shortcuts" onClick={run(onKeys)} />
           <Item icon={<RotateCcw size={13} />} label="Reset conversation" kbd="Ctrl ⇧ R" onClick={run(() => api.resetSession())} />
@@ -144,6 +199,11 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
               aria-label="HUD opacity"
             />
           </label>
+          {elevated ? (
+            <div className="px-2.5 py-1 text-[10.5px] text-ok/80">Running elevated — elevated clients can be armed.</div>
+          ) : (
+            <div className="px-2.5 py-1 text-[10.5px] text-warn/80">Not elevated — elevated clients will be skipped.</div>
+          )}
           <div className="my-1 h-px bg-white/[0.07]" />
           <Item icon={<Power size={13} />} label="End session" danger onClick={run(() => api.closeOverlay())} />
         </div>

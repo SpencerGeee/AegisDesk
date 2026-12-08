@@ -69,6 +69,7 @@ export interface HookStatus {
   injected: number[];
   skipped_elevated: number[];
   needs_elevation: boolean;
+  app_elevated: boolean;
   dll_present: boolean;
   faults: number;
 }

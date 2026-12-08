@@ -684,6 +684,8 @@ pub fn run() {
             overlay_trigger_answer,
             overlay_set_typing,
             overlay_reset,
+            win32::peek::overlay_peek,
+            win32::clipboard::overlay_copy,
             zen_models,
             github_status,
             github_device_start,

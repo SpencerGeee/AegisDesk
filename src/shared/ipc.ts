@@ -78,7 +78,7 @@ export interface EventMap {
   "artifacts:changed": string;
   "projects:changed": string;
   "git:progress": T.GitProgress;
-  "hud:command": "focus_ask" | "scroll_up" | "scroll_down" | "prev" | "next" | "reset";
+  "hud:command": "focus_ask" | "scroll_up" | "scroll_down" | "prev" | "next" | "reset" | "copy_answer" | "toggle_solve" | "toggle_notices";
   "app:error": string;
 }
 
