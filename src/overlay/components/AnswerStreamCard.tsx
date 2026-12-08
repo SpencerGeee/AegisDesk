@@ -21,7 +21,7 @@ export const KEYS: [string, string][] = [
   ["Esc", "Stop answer"],
 ];
 
-const navBtn = "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent";
+const navBtn = "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
 
 export default function AnswerStreamCard() {
   const { answer, handleId, lastSpan, past, view } = useLive(
@@ -51,8 +51,8 @@ export default function AnswerStreamCard() {
 
   return (
     <div className="flex flex-col px-3.5 py-2.5">
-      <div className="mb-2 flex items-start gap-2 text-[12px] leading-snug text-amber/90">
-        <span className="mt-px shrink-0 text-[10px] font-semibold uppercase tracking-[0.06em] text-amber">Q</span>
+      <div className="mb-2 flex items-start gap-2 text-[12px] leading-snug text-warn/90">
+        <span className="mt-px shrink-0 text-[10px] font-semibold uppercase tracking-[0.06em] text-warn">Q</span>
         <span className="line-clamp-2 flex-1">{question}</span>
         {total > 1 && (
           <span className="flex shrink-0 items-center gap-0.5 text-zinc-500" title="Answer history (Alt+Shift+Left/Right)">
@@ -84,12 +84,12 @@ export default function AnswerStreamCard() {
             </div>
           )
         )}
-        {!old && s.error && <div className="rounded-[8px] border border-crimson/30 bg-crimson/10 px-2.5 py-1.5 text-[12px] text-[#fca5a5]">{s.error}</div>}
+        {!old && s.error && <div className="rounded-[8px] border border-err/30 bg-err/10 px-2.5 py-1.5 text-[12px] text-err-soft">{s.error}</div>}
       </div>
       {cites.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-1">
           {cites.map((c) => (
-            <span key={c} className="max-w-full truncate rounded-[5px] border border-cyan/25 bg-cyan/[0.08] px-1.5 py-px font-mono text-[10px] text-cyan">{c}</span>
+            <span key={c} className="max-w-full truncate rounded-[5px] border border-accent/25 bg-accent/[0.08] px-1.5 py-px font-mono text-[10px] text-accent">{c}</span>
           ))}
         </div>
       )}
@@ -104,7 +104,7 @@ export default function AnswerStreamCard() {
       )}
       {!old && s.done && lastSpan && (
         <div className="tnum mt-2 flex flex-wrap gap-x-3 font-mono text-[10px] text-zinc-500">
-          <span>TTFT <span className={(lastSpan.end_to_end_ttft_ms ?? Infinity) < 1000 ? "text-emerald" : "text-amber"}>{ms(lastSpan.end_to_end_ttft_ms)}</span></span>
+          <span>TTFT <span className={(lastSpan.end_to_end_ttft_ms ?? Infinity) < 1000 ? "text-ok" : "text-warn"}>{ms(lastSpan.end_to_end_ttft_ms)}</span></span>
           <span>LLM {ms(lastSpan.llm_ttft_ms)}</span>
           <span>{s.provider}</span>
           <span>{lastSpan.cached_tokens}/{lastSpan.input_tokens} cached</span>

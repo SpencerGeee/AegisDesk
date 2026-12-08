@@ -10,11 +10,11 @@ export const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
 
 export function Panel({ title, description, actions, children, className = "" }: { title?: ReactNode; description?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={`surface rounded-[14px] p-5 ${className}`}>
+    <section className={`surface rounded-[12px] p-5 ${className}`}>
       {(title || actions) && (
         <header className="mb-4 flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h2 className="truncate text-[14px] font-semibold text-ink">{title}</h2>
+            <h2 className="truncate text-[14px] font-medium tracking-[-0.01em] text-zinc-50">{title}</h2>
             {description && <p className="mt-0.5 text-[12px] text-mute">{description}</p>}
           </div>
           <div className="flex shrink-0 items-center gap-2">{actions}</div>
@@ -25,15 +25,15 @@ export function Panel({ title, description, actions, children, className = "" }:
   );
 }
 
-type Variant = "primary" | "ghost" | "danger" | "amber" | "subtle";
+type Variant = "primary" | "ghost" | "danger" | "warn" | "subtle";
 type Size = "sm" | "md";
 export function Button({ variant = "ghost", size = "md", className = "", ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: Size }) {
   const v: Record<Variant, string> = {
-    primary: "bg-cyan text-obsidian font-semibold border-cyan shadow-[0_1px_0_rgb(255_255_255/0.35)_inset,0_6px_20px_-8px_rgb(34_211_238/0.55)] hover:bg-[#45dcf2]",
-    ghost: "bg-white/[0.04] text-zinc-200 border-hairline hover:bg-white/[0.08] hover:border-hairline-strong hover:text-white",
+    primary: "bg-accent text-on-accent font-semibold border-accent hover:bg-accent-hover hover:border-accent-hover disabled:bg-raised disabled:text-zinc-400 disabled:border-hairline",
+    ghost: "bg-raised text-zinc-200 border-hairline hover:border-hairline-strong hover:text-zinc-50",
     subtle: "bg-transparent text-mute border-transparent hover:bg-white/[0.05] hover:text-zinc-100",
-    danger: "bg-crimson/10 text-[#f87171] border-crimson/35 hover:bg-crimson/20",
-    amber: "bg-amber/10 text-amber border-amber/35 hover:bg-amber/20",
+    danger: "bg-err/10 text-err border-err/35 hover:bg-err/20",
+    warn: "bg-warn/10 text-warn border-warn/35 hover:bg-warn/20",
   };
   const s = size === "sm" ? "h-7 px-2.5 text-[12px] gap-1.5 rounded-[8px]" : "h-8 px-3.5 text-[12.5px] gap-2 rounded-[10px]";
   return (
@@ -80,14 +80,14 @@ export function Markdown({ text }: { text: string }) {
   );
 }
 
-type Tone = "zinc" | "cyan" | "amber" | "emerald" | "crimson";
+type Tone = "zinc" | "accent" | "warn" | "ok" | "err";
 export function Badge({ tone = "zinc", children, dot }: { tone?: Tone; children: ReactNode; dot?: boolean }) {
   const t = {
-    zinc: "text-zinc-300 bg-white/[0.04] border-hairline",
-    cyan: "text-cyan bg-cyan/[0.08] border-cyan/25",
-    amber: "text-amber bg-amber/[0.08] border-amber/25",
-    emerald: "text-emerald bg-emerald/[0.08] border-emerald/25",
-    crimson: "text-[#f87171] bg-crimson/[0.08] border-crimson/25",
+    zinc: "text-zinc-300 bg-raised border-hairline",
+    accent: "text-accent bg-accent/[0.08] border-accent/25",
+    warn: "text-warn bg-warn/[0.08] border-warn/25",
+    ok: "text-ok bg-ok/[0.08] border-ok/25",
+    err: "text-err bg-err/[0.08] border-err/25",
   }[tone];
   return (
     <span className={`tnum inline-flex h-[22px] items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium ${t}`}>
@@ -97,7 +97,7 @@ export function Badge({ tone = "zinc", children, dot }: { tone?: Tone; children:
   );
 }
 
-export const severityTone = (s: string) => (s === "blocker" ? "crimson" : s === "major" ? "amber" : s === "praise" ? "emerald" : "zinc") as Tone;
+export const severityTone = (s: string) => (s === "blocker" ? "err" : s === "major" ? "warn" : s === "praise" ? "ok" : "zinc") as Tone;
 
 /** Empty state that teaches the next step. */
 export function Empty({ icon: Icon, title, children, action }: { icon?: LucideIcon; title?: string; children?: ReactNode; action?: ReactNode }) {
@@ -120,9 +120,9 @@ export function Progress({ value, label }: { value: number | null; label?: React
     <div className="flex flex-col gap-1.5">
       <div className="relative h-1 overflow-hidden rounded-full bg-white/[0.06]">
         {value === null ? (
-          <div className="skeleton absolute inset-0 !rounded-full !bg-[linear-gradient(90deg,transparent,rgb(34_211_238/0.6),transparent)]" />
+          <div className="skeleton absolute inset-0 !rounded-full !bg-[linear-gradient(90deg,transparent,rgb(226_112_58/0.6),transparent)]" />
         ) : (
-          <div className="h-full rounded-full bg-cyan transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${Math.max(2, Math.min(100, value))}%` }} />
+          <div className="h-full rounded-full bg-accent transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${Math.max(2, Math.min(100, value))}%` }} />
         )}
       </div>
       {label && <div className="truncate text-[11.5px] text-mute">{label}</div>}
@@ -152,7 +152,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
         setTimeout(() => setDone(false), 1400);
       }}
     >
-      {done ? <Check size={13} className="text-emerald" /> : <Copy size={13} />} {done ? "Copied" : label}
+      {done ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {done ? "Copied" : label}
     </Button>
   );
 }
@@ -170,14 +170,14 @@ export function NoProject() {
 }
 
 export function InlineError({ children }: { children: ReactNode }) {
-  return <div role="alert" className="mb-4 rounded-[10px] border border-crimson/30 bg-crimson/[0.06] px-3 py-2 text-[12.5px] text-[#fca5a5]">{children}</div>;
+  return <div role="alert" className="mb-4 rounded-[10px] border border-err/30 bg-err/[0.06] px-3 py-2 text-[12.5px] text-err-soft">{children}</div>;
 }
 
 /** Provider + token usage badges for an LLM stream. */
 export function StreamMeta({ stream, live }: { stream: StreamState; live?: boolean }) {
   return (
     <>
-      {live && <Badge tone="cyan" dot>Streaming</Badge>}
+      {live && <Badge tone="accent" dot>Streaming</Badge>}
       {stream.provider && <Badge>{stream.provider}</Badge>}
       {stream.usage && (
         <Badge>
@@ -214,9 +214,9 @@ export function WebSources({ sources }: { sources: WebSource[] }) {
                 type="button"
                 onClick={() => void open(s.url)}
                 title={s.url}
-                className="flex max-w-[300px] items-center gap-1.5 rounded-[7px] border border-hairline bg-white/[0.02] px-2 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-hairline-strong hover:text-white"
+                className="flex max-w-[300px] items-center gap-1.5 rounded-[7px] border border-hairline bg-white/[0.02] px-2 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-hairline-strong hover:text-zinc-50"
               >
-                <span className="tnum font-mono text-[10px] text-cyan">{i + 1}</span>
+                <span className="tnum font-mono text-[10px] text-accent">{i + 1}</span>
                 <span className="truncate">{s.title || h}</span>
                 {showHost && <span className="shrink-0 text-mute">{h}</span>}
               </button>

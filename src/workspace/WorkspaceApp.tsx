@@ -62,13 +62,13 @@ export default function WorkspaceApp() {
   const current = TABS.find((t) => t.id === tab);
   return (
     <div className="flex h-full bg-obsidian text-zinc-100">
-      <aside className="flex w-[264px] shrink-0 flex-col border-r border-hairline bg-panel/70">
+      <aside className="flex w-[248px] shrink-0 flex-col border-r border-hairline bg-panel">
         <div className="flex items-center gap-3 px-4 pb-5 pt-5">
-          <span className="grid size-8 place-items-center rounded-[10px] border border-cyan/25 bg-cyan/[0.08] text-cyan shadow-[inset_0_1px_0_rgb(255_255_255/0.08)]">
-            <ShieldCheck size={17} />
+          <span className="grid size-7 place-items-center rounded-[8px] bg-accent text-on-accent">
+            <ShieldCheck size={15} />
           </span>
           <div className="leading-tight">
-            <div className="text-[14px] font-semibold tracking-[-0.01em] text-white">AegisDesk</div>
+            <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-zinc-50">AegisDesk</div>
             <div className="text-[11.5px] text-mute">Preparation workspace</div>
           </div>
         </div>
@@ -80,16 +80,16 @@ export default function WorkspaceApp() {
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 aria-current={on ? "page" : undefined}
-                className={`relative flex h-9 items-center gap-2.5 rounded-[10px] px-3 text-left text-[13px] transition-colors duration-150 ${on ? "text-white" : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"}`}
+                className={`relative flex h-9 items-center gap-2.5 rounded-[10px] px-3 text-left text-[13px] transition-colors duration-150 ${on ? "text-zinc-50" : "text-zinc-400 hover:bg-raised hover:text-zinc-100"}`}
               >
-                {on && <motion.span layoutId="nav-active" transition={spring} className="absolute inset-0 rounded-[10px] border border-hairline bg-white/[0.06] shadow-[inset_0_1px_0_rgb(255_255_255/0.05)]" />}
-                <t.icon size={16} className={`relative ${on ? "text-cyan" : ""}`} />
+                {on && <motion.span layoutId="nav-active" transition={spring} className="absolute inset-0 rounded-[10px] bg-raised" />}
+                <t.icon size={16} className={`relative ${on ? "text-accent" : ""}`} />
                 <span className="relative">{t.label}</span>
               </button>
             );
           })}
         </nav>
-        <div className="mt-6 flex items-center justify-between px-5 pb-2 text-[12px] font-medium text-zinc-400">
+        <div className="mt-6 flex items-center justify-between px-5 pb-2 text-[11px] font-medium uppercase tracking-[0.08em] text-zinc-500">
           <span>Projects</span>
           <span className="tnum text-mute">{projects.length}</span>
         </div>
@@ -105,11 +105,11 @@ export default function WorkspaceApp() {
               <button
                 key={p.id}
                 onClick={() => void select(p.id)}
-                className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-colors duration-150 ${on ? "bg-white/[0.06]" : "hover:bg-white/[0.035]"}`}
+                className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-colors duration-150 ${on ? "bg-raised" : "hover:bg-raised/60"}`}
               >
-                <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-cyan shadow-[0_0_8px_rgb(34_211_238/0.8)]" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
+                <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-accent" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
                 <span className="min-w-0">
-                  <span className={`block truncate text-[13px] ${on ? "text-white" : "text-zinc-300"}`}>{p.name}</span>
+                  <span className={`block truncate text-[13px] ${on ? "text-zinc-50" : "text-zinc-300"}`}>{p.name}</span>
                   <span className="tnum block text-[11.5px] text-mute">
                     {p.chunk_count.toLocaleString()} chunks · {p.criteria_count} criteria
                   </span>
@@ -121,7 +121,7 @@ export default function WorkspaceApp() {
         <div className="flex flex-col gap-2 border-t border-hairline p-3">
           <Button variant="primary" className="h-9 w-full !justify-start" disabled={!selectedId || launching} onClick={() => launch(selectedId)} title={selectedId ? undefined : "Select a project first"}>
             <Radio size={15} /> {launching ? "Launching…" : "Launch walkthrough"}
-            <kbd className="ml-auto rounded-[5px] bg-obsidian/15 px-1.5 py-0.5 text-obsidian/70">Ctrl⇧L</kbd>
+            <kbd className="ml-auto rounded-[5px] bg-on-accent/10 px-1.5 py-0.5 text-on-accent/70">Ctrl⇧L</kbd>
           </Button>
           <Button variant="subtle" className="w-full" disabled={launching} onClick={() => launch(null)}>
             Open overlay without a project
@@ -129,9 +129,9 @@ export default function WorkspaceApp() {
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-hairline px-8">
+        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-hairline px-8">
           {current && <current.icon size={16} className="text-mute" />}
-          <h1 className="text-[14px] font-semibold text-white">{current?.label}</h1>
+          <h1 className="text-[13.5px] font-medium text-zinc-50">{current?.label}</h1>
           {detail && (
             <>
               <span className="text-zinc-700">/</span>
@@ -147,11 +147,11 @@ export default function WorkspaceApp() {
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               role="alert"
-              className="mx-8 mt-4 flex items-start gap-3 rounded-[12px] border border-crimson/30 bg-crimson/[0.07] px-4 py-3 text-[12.5px] text-[#fca5a5]"
+              className="mx-8 mt-4 flex items-start gap-3 rounded-[12px] border border-err/30 bg-err/[0.07] px-4 py-3 text-[12.5px] text-err-soft"
             >
-              <AlertTriangle size={15} className="mt-0.5 text-crimson" />
+              <AlertTriangle size={15} className="mt-0.5 text-err" />
               <span className="flex-1 whitespace-pre-wrap leading-relaxed">{error}</span>
-              <button onClick={() => setError(null)} aria-label="Dismiss error" className="rounded-md p-0.5 text-[#fca5a5]/70 hover:text-white">
+              <button onClick={() => setError(null)} aria-label="Dismiss error" className="rounded-md p-0.5 text-err-soft/70 hover:text-zinc-50">
                 <X size={15} />
               </button>
             </motion.div>

@@ -110,7 +110,7 @@ export default function RepoRubricIngest() {
               <dt>Chunks written</dt><dd className="text-zinc-200">{stats.chunks_written}</dd>
               <dt>Commits</dt><dd className="text-zinc-200">{stats.commits}</dd>
               <dt>Rubric criteria</dt><dd className="text-zinc-200">{stats.criteria}</dd>
-              <dt>Embeddings</dt><dd>{stats.embedded ? <Badge tone="emerald">bge-small 384d</Badge> : <Badge tone="amber">BM25 only</Badge>}</dd>
+              <dt>Embeddings</dt><dd>{stats.embedded ? <Badge tone="ok">bge-small 384d</Badge> : <Badge tone="warn">BM25 only</Badge>}</dd>
               <dt>Elapsed</dt><dd className="text-zinc-200">{(stats.elapsed_ms / 1000).toFixed(1)} s</dd>
             </dl>
           </Panel>
@@ -143,10 +143,10 @@ export default function RepoRubricIngest() {
               {busy && progress && <div className="mb-4"><Progress value={progress.total ? (100 * progress.done) / progress.total : null} label={`${progress.phase} · ${progress.message}`} /></div>}
               <p className="mb-3 truncate font-mono text-[12px] text-zinc-400">{detail.project.repo_path ?? "Rubric-only project (no repository)"}</p>
               <div className="flex flex-wrap gap-2">
-                {detail.project.git_head_sha && <Badge tone="cyan"><span className="font-mono">HEAD {detail.project.git_head_sha.slice(0, 10)}</span></Badge>}
+                {detail.project.git_head_sha && <Badge tone="accent"><span className="font-mono">HEAD {detail.project.git_head_sha.slice(0, 10)}</span></Badge>}
                 <Badge>{detail.project.chunk_count.toLocaleString()} chunks</Badge>
                 <Badge>{detail.project.criteria_count} criteria</Badge>
-                {detail.project.has_brief && <Badge tone="emerald" dot>Brief frozen</Badge>}
+                {detail.project.has_brief && <Badge tone="ok" dot>Brief frozen</Badge>}
               </div>
             </Panel>
             <CriteriaTable criteria={detail.criteria} onChange={refreshDetail} />
@@ -171,8 +171,8 @@ function CriteriaTable({ criteria, onChange }: { criteria: RubricCriterion[]; on
       description="Mark each requirement as you satisfy it. The planner and auditor read this status."
       actions={
         <div className="flex gap-1.5">
-          <Badge tone="emerald">{counts.met} met</Badge>
-          <Badge tone="amber">{counts.partial} partial</Badge>
+          <Badge tone="ok">{counts.met} met</Badge>
+          <Badge tone="warn">{counts.partial} partial</Badge>
           <Badge>{counts.unmet} unmet</Badge>
         </div>
       }
@@ -188,17 +188,17 @@ function CriteriaTable({ criteria, onChange }: { criteria: RubricCriterion[]; on
             <tbody>
               {criteria.map((c) => (
                 <tr key={c.id} className="border-t border-hairline align-top transition-colors hover:bg-white/[0.02]">
-                  <td className="py-3 pr-2 font-mono text-[11.5px] text-cyan">{c.id}</td>
+                  <td className="py-3 pr-2 font-mono text-[11.5px] text-accent">{c.id}</td>
                   <td className="py-3 pr-3 text-zinc-400">{c.category}</td>
                   <td className="py-3 pr-3 leading-relaxed text-zinc-100">
                     {c.requirement_text}
                     <div className="mt-1 flex items-start gap-1.5 text-[12px] text-mute"><CheckCircle2 size={13} className="mt-[3px]" /> {c.acceptance_check}</div>
-                    {c.evidence_notes && <div className="mt-1 text-[12px] text-amber/90">{c.evidence_notes}</div>}
+                    {c.evidence_notes && <div className="mt-1 text-[12px] text-warn/90">{c.evidence_notes}</div>}
                   </td>
                   <td className="py-3 text-right text-zinc-400">{c.weight}</td>
                   <td className="py-2.5 pl-4">
                     <select
-                      className={`${inputCls} h-7 w-full text-[12px] ${c.status === "met" ? "!text-emerald" : c.status === "partial" ? "!text-amber" : ""}`}
+                      className={`${inputCls} h-7 w-full text-[12px] ${c.status === "met" ? "!text-ok" : c.status === "partial" ? "!text-warn" : ""}`}
                       value={c.status}
                       onChange={async (e) => {
                         await api.rubricUpdateStatus(c.id, e.target.value as RubricCriterion["status"]);
@@ -258,12 +258,12 @@ function RagSearch({ projectId }: { projectId: string }) {
         </select>
         <Button onClick={run} disabled={!q.trim()}><Search size={14} /> Search</Button>
       </div>
-      {err && <div className="mb-3 rounded-[10px] border border-crimson/30 bg-crimson/[0.06] px-3 py-2 text-[12px] text-[#fca5a5]">{err}</div>}
+      {err && <div className="mb-3 rounded-[10px] border border-err/30 bg-err/[0.06] px-3 py-2 text-[12px] text-err-soft">{err}</div>}
       <div className="flex max-h-[28rem] flex-col gap-2 overflow-auto scroll-thin">
         {hits.map((h) => (
           <details key={h.chunk_uid} className="rounded-[10px] border border-hairline bg-black/25 px-3.5 py-2.5 transition-colors open:bg-black/40 hover:border-hairline-strong">
             <summary className="flex cursor-pointer list-none items-center gap-2 text-[12.5px]">
-              <span className="truncate font-mono text-[12px] text-cyan">{h.file_path}<span className="text-mute">:{h.start_line}–{h.end_line}</span></span>
+              <span className="truncate font-mono text-[12px] text-accent">{h.file_path}<span className="text-mute">:{h.start_line}–{h.end_line}</span></span>
               {h.symbol_name && <span className="truncate text-zinc-200">{h.symbol_name}</span>}
               <span className="ml-auto flex shrink-0 items-center gap-2"><Badge>{h.source_type}</Badge><span className="tnum font-mono text-[11px] text-mute">{h.score.toFixed(4)}</span></span>
             </summary>

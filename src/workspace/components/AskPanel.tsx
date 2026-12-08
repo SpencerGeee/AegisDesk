@@ -78,7 +78,7 @@ export default function AskPanel() {
           <Empty icon={MessageSquareText} title="Ask about the code or anything beyond it">
             <span className="mt-3 flex flex-wrap justify-center gap-1.5">
               {EXAMPLES.map((e) => (
-                <button key={e} onClick={() => void ask(e)} className="rounded-full border border-hairline px-3 py-1 text-[12px] text-zinc-300 transition-colors hover:border-hairline-strong hover:text-white">
+                <button key={e} onClick={() => void ask(e)} className="rounded-full border border-hairline px-3 py-1 text-[12px] text-zinc-300 transition-colors hover:border-hairline-strong hover:text-zinc-50">
                   {e}
                 </button>
               ))}
@@ -109,7 +109,7 @@ export default function AskPanel() {
                     <Markdown text={stream.text} />
                   ) : (
                     <>
-                      {deep && <div className="mb-2 flex items-center gap-1.5 text-[12px] text-mute"><Layers size={13} className="animate-pulse text-cyan" /> Searching and reading pages…</div>}
+                      {deep && <div className="mb-2 flex items-center gap-1.5 text-[12px] text-mute"><Layers size={13} className="animate-pulse text-accent" /> Searching and reading pages…</div>}
                       <SkeletonLines lines={3} />
                     </>
                   )}
@@ -157,7 +157,7 @@ export default function AskPanel() {
             aria-pressed={deep}
             onClick={() => setDeep(!deep)}
             title="Search and read full pages (Firecrawl). Slower, more thorough."
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${deep ? "border-cyan/40 bg-cyan/[0.08] text-cyan" : "border-hairline text-zinc-400 hover:border-hairline-strong hover:text-zinc-200"}`}
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors ${deep ? "border-accent/40 bg-accent/[0.08] text-accent" : "border-hairline text-zinc-400 hover:border-hairline-strong hover:text-zinc-200"}`}
           >
             <Layers size={12} /> Deep web
           </button>

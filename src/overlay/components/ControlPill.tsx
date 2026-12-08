@@ -14,10 +14,10 @@ function Btn({ title, onClick, children, accent, on }: { title: string; onClick:
       onClick={onClick}
       className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium ${ease} ${
         accent
-          ? "bg-[linear-gradient(180deg,#3fdcf2,#0e9fbf)] font-semibold text-[#03161c] shadow-[0_2px_10px_rgb(34_211_238/0.25),inset_0_0.5px_0_rgb(255_255_255/0.55)] hover:brightness-110"
+          ? "bg-accent font-semibold text-on-accent hover:bg-accent-hover"
           : on
-            ? "bg-white/[0.1] text-cyan"
-            : "text-white/70 hover:bg-white/[0.08] hover:text-white"
+            ? "bg-white/[0.1] text-accent"
+            : "text-zinc-50/70 hover:bg-white/[0.08] hover:text-zinc-50"
       }`}
     >
       {children}
@@ -32,15 +32,15 @@ function Timer({ since }: { since: number | undefined }) {
     return () => clearInterval(t);
   }, []);
   const s = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
-  return <span className="tnum font-mono text-[11.5px] text-white/60">{`${Math.floor(s / 60)}`.padStart(2, "0")}:{`${s % 60}`.padStart(2, "0")}</span>;
+  return <span className="tnum font-mono text-[11.5px] text-zinc-50/60">{`${Math.floor(s / 60)}`.padStart(2, "0")}:{`${s % 60}`.padStart(2, "0")}</span>;
 }
 
 function Item({ icon, label, kbd, onClick, danger }: { icon: ReactNode; label: string; kbd?: string; onClick: () => void; danger?: boolean }) {
   return (
-    <button onClick={onClick} className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] ${ease} ${danger ? "text-[#fca5a5] hover:bg-crimson/15" : "text-white/80 hover:bg-white/[0.07]"}`}>
-      <span className="text-white/50">{icon}</span>
+    <button onClick={onClick} className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] ${ease} ${danger ? "text-err-soft hover:bg-err/15" : "text-zinc-50/80 hover:bg-white/[0.07]"}`}>
+      <span className="text-zinc-50/50">{icon}</span>
       <span className="flex-1">{label}</span>
-      {kbd && <kbd className="font-sans text-[10.5px] text-white/35">{kbd}</kbd>}
+      {kbd && <kbd className="font-sans text-[10.5px] text-zinc-50/35">{kbd}</kbd>}
     </button>
   );
 }
@@ -51,18 +51,18 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
   const [menu, setMenu] = useState(false);
   const locked = !!stealth?.excluded_from_capture;
   const answering = !!status?.answering;
-  // Spec: injected non-empty = green, elevation skips = amber, any detour/installation fault = red.
+  // Spec: injected non-empty = green, elevation skips = warn, any detour/installation fault = red.
   const hookTone = !hook
     ? "idle"
     : hook.faults > 0
       ? "red"
       : hook.needs_elevation
-        ? "amber"
+        ? "warn"
         : hook.injected.length > 0
           ? "green"
           : hook.dll_present
             ? "idle"
-            : "amber";
+            : "warn";
   const hookTip = !hook
     ? "Capture hook: starting…"
     : hook.faults > 0
@@ -75,9 +75,9 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
             ? "Capture hook ready; no matching capture app is running"
             : "Capture hook DLL not built — run scripts/build-hook.ps1";
   const hookDot = {
-    green: "bg-emerald shadow-[0_0_6px_rgb(52_211_153/0.7)]",
-    amber: "bg-amber-400 shadow-[0_0_6px_rgb(251_191_36/0.7)]",
-    red: "bg-crimson",
+    green: "bg-ok",
+    warn: "bg-warn",
+    red: "bg-err",
     idle: "bg-white/25",
   }[hookTone];
   const run = (f: () => unknown) => () => {
@@ -93,8 +93,8 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
       >
         <span data-tauri-drag-region className="flex items-center gap-2 pr-1.5" title={answering ? "Answering" : "Listening"}>
           <span className="relative flex size-2">
-            <span className={`absolute inline-flex size-full rounded-full ${answering ? "animate-ping bg-cyan/70" : "animate-pulse bg-emerald/50"}`} />
-            <span className={`relative inline-flex size-2 rounded-full ${answering ? "bg-cyan" : "bg-emerald"}`} />
+            <span className={`absolute inline-flex size-full rounded-full ${answering ? "animate-ping bg-accent/70" : "animate-pulse bg-ok/50"}`} />
+            <span className={`relative inline-flex size-2 rounded-full ${answering ? "bg-accent" : "bg-ok"}`} />
           </span>
           <Timer since={status?.session?.started_at} />
         </span>
@@ -113,7 +113,7 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
         </Btn>
         <span className={`size-1.5 rounded-full ${hookDot}`} title={hookTip} aria-label={hookTip} />
         <span
-          className={`grid size-7 place-items-center rounded-full ${locked ? "text-emerald" : "animate-pulse bg-crimson/20 text-[#fca5a5]"}`}
+          className={`grid size-7 place-items-center rounded-full ${locked ? "text-ok" : "animate-pulse bg-err/20 text-err-soft"}`}
           title={locked ? "Hidden from screen capture (verified)" : "Visible to screen capture — open the menu to re-lock"}
         >
           {locked ? <Lock size={12} /> : <LockOpen size={12} />}
@@ -131,7 +131,7 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
           {!locked && <Item icon={<Lock size={13} />} label="Re-lock capture exclusion" onClick={run(() => api.setStealth({ panicHide: false }))} />}
           <Item icon={<Keyboard size={13} />} label="Shortcuts" onClick={run(onKeys)} />
           <Item icon={<RotateCcw size={13} />} label="Reset conversation" kbd="Ctrl ⇧ R" onClick={run(() => api.resetSession())} />
-          <label className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-white/80">
+          <label className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-zinc-50/80">
             <span className="flex-1">Opacity</span>
             <input
               type="range"
@@ -140,7 +140,7 @@ export default function ControlPill({ onAsk, onKeys }: { onAsk: () => void; onKe
               step={0.02}
               value={stealth?.opacity ?? 0.88}
               onChange={(e) => api.setStealth({ opacity: Number(e.target.value) })}
-              className="w-24 accent-cyan-400"
+              className="w-24 accent-accent"
               aria-label="HUD opacity"
             />
           </label>

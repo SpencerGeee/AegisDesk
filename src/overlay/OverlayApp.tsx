@@ -23,7 +23,7 @@ function Notices() {
   ].filter(Boolean) as string[];
   if (!notes.length) return null;
   return (
-    <div className="flex flex-col gap-1 border-t border-white/[0.07] px-3.5 py-2 text-[11px] leading-snug text-amber/90">
+    <div className="flex flex-col gap-1 border-t border-white/[0.07] px-3.5 py-2 text-[11px] leading-snug text-warn/90">
       {notes.map((n) => (
         <div key={n} className="flex gap-1.5">
           <AlertTriangle size={11} className="mt-[2px] shrink-0" />
@@ -126,8 +126,8 @@ export default function OverlayApp() {
             <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 border-b border-white/[0.07] px-3.5 py-3 text-[11.5px]">
               {KEYS.map(([k, v]) => (
                 <div key={k} className="flex items-center justify-between gap-2">
-                  <span className="text-white/50">{v}</span>
-                  <kbd className="rounded-[5px] border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-sans text-white/75">{k}</kbd>
+                  <span className="text-zinc-50/50">{v}</span>
+                  <kbd className="rounded-[5px] border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-sans text-zinc-50/75">{k}</kbd>
                 </div>
               ))}
             </div>
