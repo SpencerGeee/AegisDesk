@@ -70,17 +70,26 @@ fn silero_prob(session: &mut ort::session::Session, state: &mut [f32], context: 
     Ok(prob.first().copied().unwrap_or(0.0))
 }
 
+/// Acknowledgements and small talk never trigger an answer, whatever their punctuation.
+pub fn is_small_talk(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    let words = t.split_whitespace().count();
+    const SMALL: &[&str] = &["okay", "ok", "great", "cool", "thanks", "thank you", "sounds good", "makes sense", "got it", "nice", "perfect", "alright", "mm", "hmm", "yeah", "right", "can you hear me", "is that okay", "does that make sense", "how are you"];
+    let bare = t.trim_matches(|c: char| !c.is_alphanumeric());
+    SMALL.iter().any(|s| bare == *s || (words <= 5 && bare.starts_with(s) && !t.ends_with('?')))
+}
+
+/// Flux already decided the turn is over, so any substantive interviewer turn ("I'd love to hear about
+/// your Kafka setup") deserves an answer — the regex gate is only needed when silence is the sole signal.
+pub fn worth_answering(turn: &str) -> bool {
+    turn.split_whitespace().count() >= 4 && !is_small_talk(turn)
+}
+
 /// Interrogative-intent score in [0,1]. Deterministic heuristic, no LLM call.
 pub fn question_score(text: &str) -> f32 {
     let t = text.trim().to_lowercase();
     let words: Vec<&str> = t.split_whitespace().collect();
-    if words.len() <= 2 {
-        return 0.0;
-    }
-    // Acknowledgements and small talk never trigger, whatever their punctuation.
-    const SMALL: &[&str] = &["okay", "ok", "great", "cool", "thanks", "thank you", "sounds good", "makes sense", "got it", "nice", "perfect", "alright", "mm", "hmm", "yeah", "right", "can you hear me", "is that okay", "does that make sense", "how are you"];
-    let bare = t.trim_matches(|c: char| !c.is_alphanumeric());
-    if SMALL.iter().any(|s| bare == *s || (words.len() <= 5 && bare.starts_with(s) && !t.ends_with('?'))) {
+    if words.len() <= 2 || is_small_talk(&t) {
         return 0.0;
     }
     const WH: &[&str] = &[
@@ -130,6 +139,9 @@ mod tests {
         assert!(question_score("Okay great, thanks.") < QUESTION_THRESHOLD);
         assert!(question_score("Does that make sense?") < QUESTION_THRESHOLD);
         assert!(question_score("Can you hear me?") < QUESTION_THRESHOLD);
+        assert!(worth_answering("I'd love to hear about your Kafka setup"));
+        assert!(!worth_answering("Okay great, thanks."));
+        assert!(!worth_answering("Does that make sense?"));
     }
 
     #[test]

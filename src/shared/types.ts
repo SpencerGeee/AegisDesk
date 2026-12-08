@@ -83,7 +83,7 @@ export interface LiveStatus {
 }
 export interface OverlayStatus { stealth: StealthStatus; live: LiveStatus; hook: HookStatus }
 export interface TranscriptDelta {
-  speaker: SpeakerChannel; text: string; is_final: boolean; confidence: number; audio_latency_ms: number; timestamp_ms: number; engine: string;
+  speaker: SpeakerChannel; text: string; is_final: boolean; confidence: number; audio_latency_ms: number; timestamp_ms: number; engine: string; eager: boolean;
 }
 export interface ScreenContext { window_title: string; text: string; captured_at: number; phash: number; ocr_ms: number }
 export interface AnswerStart { question: string; trigger: string; citations: string[]; handle_id: string }

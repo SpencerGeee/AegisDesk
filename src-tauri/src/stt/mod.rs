@@ -33,6 +33,9 @@ pub struct TranscriptDelta {
     pub audio_latency_ms: f64,
     pub timestamp_ms: i64,
     pub engine: String,
+    /// Flux EagerEndOfTurn: turn probably over; safe to start a speculative answer.
+    #[serde(default)]
+    pub eager: bool,
 }
 
 /// One 32 ms (512-sample) 16 kHz frame plus its VAD decision.
@@ -103,6 +106,7 @@ impl<T: UtteranceTranscriber> SttEngine for UtteranceEngine<T> {
                         audio_latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         timestamp_ms: now_ms(),
                         engine: self.0.name().into(),
+                        eager: false,
                     })
                     .await?;
                 }
