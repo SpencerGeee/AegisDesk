@@ -451,6 +451,8 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
     // so we answer once they've actually stopped (Cluely-style), with the whole turn as the question.
     let mut pending: Option<(tauri::async_runtime::JoinHandle<()>, Arc<AtomicBool>)> = None;
     let mut last_fired = String::new();
+    // Flux EagerEndOfTurn starts the answer before EndOfTurn confirms it: (eager transcript, answer task).
+    let mut spec: Option<(String, tauri::async_runtime::JoinHandle<()>)> = None;
     while let Some(d) = rx.recv().await {
         let _ = app.emit("stt:transcript", &d);
         if d.speaker == SpeakerChannel::Interviewer && !d.text.trim().is_empty() {
@@ -463,7 +465,35 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
         let state = app.state::<AppState>();
         let guard = state.live.lock().await;
         let Some(rt) = guard.as_ref() else { break };
+        // Drop the speculative answer once the interviewer's turn moves past what it answered (TurnResumed
+        // with new words, or an EndOfTurn transcript that differs). Same text = it was the right answer.
+        if d.speaker == SpeakerChannel::Interviewer && !d.eager && spec.as_ref().is_some_and(|(t, _)| d.is_final || t != &d.text) {
+            if let Some((t, h)) = spec.take() {
+                if t != d.text {
+                    h.abort();
+                    last_fired.clear();
+                    if let Some(id) = rt.current_stream.lock().ok().and_then(|mut c| c.take()) {
+                        crate::state::cancel_stream(&app, Some(&id));
+                    }
+                }
+            }
+        }
         if !d.is_final {
+            if d.eager && d.speaker == SpeakerChannel::Interviewer {
+                let turn = interviewer_turn(&rt.segs, &d.text);
+                let auto = rt.status.lock().map(|s| s.auto_answer).unwrap_or(false);
+                if auto && turn != last_fired && !rt.triggers_paused.load(Ordering::Relaxed) && vad::worth_answering(&turn) {
+                    last_fired = turn.clone();
+                    let speech_end = Instant::now().checked_sub(Duration::from_secs_f64(d.audio_latency_ms / 1000.0));
+                    let (app2, lat) = (app.clone(), d.audio_latency_ms);
+                    let h = tauri::async_runtime::spawn(async move {
+                        if let Err(e) = answer(&app2, "auto_eager", None, Some(turn), speech_end, Some(lat)).await {
+                            let _ = app2.emit("app:error", format!("auto-answer: {e:#}"));
+                        }
+                    });
+                    spec = Some((d.text.clone(), h));
+                }
+            }
             if d.speaker == SpeakerChannel::Interviewer {
                 if let Ok(mut p) = rt.partial.lock() {
                     *p = d.text.clone();
@@ -486,31 +516,22 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
         }
         // The interviewer's whole turn (finals since the candidate last spoke, ≤30 s) is the question,
         // so multi-sentence questions ("We use Redis. Why not Postgres?") aren't answered from the tail only.
-        let turn = rt
-            .segs
-            .lock()
-            .map(|mut segs| {
-                segs.push_back(Seg { speaker: d.speaker, text: d.text.clone(), at: Instant::now() });
-                while segs.len() > 200 {
-                    segs.pop_front();
-                }
-                let mut run: Vec<&str> = segs
-                    .iter()
-                    .rev()
-                    .take_while(|s| s.speaker == SpeakerChannel::Interviewer && s.at.elapsed() <= Duration::from_secs(30))
-                    .map(|s| s.text.as_str())
-                    .collect();
-                run.reverse();
-                run.join(" ")
-            })
-            .unwrap_or_else(|_| d.text.clone());
+        if let Ok(mut segs) = rt.segs.lock() {
+            segs.push_back(Seg { speaker: d.speaker, text: d.text.clone(), at: Instant::now() });
+            while segs.len() > 200 {
+                segs.pop_front();
+            }
+        }
+        let turn = interviewer_turn(&rt.segs, "");
         if d.speaker == SpeakerChannel::Interviewer {
             if let Ok(mut p) = rt.partial.lock() {
                 p.clear();
             }
         }
         let score = if d.speaker == SpeakerChannel::Interviewer { vad::question_score(&d.text).max(vad::question_score(&turn)) } else { 0.0 };
-        let is_q = score >= vad::QUESTION_THRESHOLD;
+        // Flux's EndOfTurn is a semantic turn decision, so statements/requests count, not just regex questions.
+        let flux = d.engine == "deepgram_flux";
+        let is_q = score >= vad::QUESTION_THRESHOLD || (flux && d.speaker == SpeakerChannel::Interviewer && vad::worth_answering(&turn));
         let (sid, dd) = (rt.session.id.clone(), d.clone());
         let started = d.timestamp_ms - d.audio_latency_ms as i64;
         let auto = rt.status.lock().map(|s| s.auto_answer).unwrap_or(false);
@@ -533,7 +554,8 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
             last_fired = turn.clone();
             let speech_end = Instant::now().checked_sub(Duration::from_secs_f64(d.audio_latency_ms / 1000.0));
             // A clear question ends the turn sooner than an open request ("walk me through…") that may continue.
-            let hold = Duration::from_millis(if turn.trim_end().ends_with('?') { 600 } else { 900 });
+            // Flux already waited for end-of-turn: no extra hold.
+            let hold = Duration::from_millis(if flux { 0 } else if turn.trim_end().ends_with('?') { 600 } else { 900 });
             let (app2, lat, started) = (app.clone(), d.audio_latency_ms, Arc::new(AtomicBool::new(false)));
             let s2 = started.clone();
             let h = tauri::async_runtime::spawn(async move {
@@ -546,6 +568,23 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
             pending = Some((h, started));
         }
     }
+}
+
+/// The interviewer's whole turn: their finals since the candidate last spoke (≤30 s), plus `tail`, so
+/// multi-sentence questions ("We use Redis. Why not Postgres?") aren't answered from the tail only.
+fn interviewer_turn(segs: &Mutex<VecDeque<Seg>>, tail: &str) -> String {
+    let Ok(segs) = segs.lock() else { return tail.to_string() };
+    let mut run: Vec<&str> = segs
+        .iter()
+        .rev()
+        .take_while(|s| s.speaker == SpeakerChannel::Interviewer && s.at.elapsed() <= Duration::from_secs(30))
+        .map(|s| s.text.as_str())
+        .collect();
+    run.reverse();
+    if !tail.is_empty() {
+        run.push(tail);
+    }
+    run.join(" ")
 }
 
 struct Snap {
