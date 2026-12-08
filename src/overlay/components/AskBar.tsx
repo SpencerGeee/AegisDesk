@@ -22,7 +22,7 @@ export default function AskBar({ onDone }: { onDone?: () => void }) {
 
   return (
     <div className="border-t border-white/[0.07] px-2.5 py-2">
-      <div className="flex h-8 items-center gap-2 rounded-full bg-[linear-gradient(180deg,#24262d,#1d1f25)] pl-3 pr-1 shadow-[inset_0_1px_2px_rgb(0_0_0/0.45),inset_0_-0.5px_0_rgb(255_255_255/0.06)] focus-within:ring-1 focus-within:ring-cyan/40">
+      <div className="flex h-8 items-center gap-2 rounded-full bg-[linear-gradient(180deg,#2a2724,#1e1c19)] pl-3 pr-1 shadow-[inset_0_1px_2px_rgb(0_0_0/0.45),inset_0_-0.5px_0_rgb(255_255_255/0.06)] focus-within:ring-1 focus-within:ring-accent/40">
         <input
           id="hud-ask"
           value={q}
@@ -49,12 +49,12 @@ export default function AskBar({ onDone }: { onDone?: () => void }) {
           disabled={!q.trim()}
           onMouseDown={(e) => e.preventDefault()}
           onClick={send}
-          className="grid size-6 place-items-center rounded-full bg-[linear-gradient(180deg,#3fdcf2,#0e9fbf)] text-[#03161c] transition-[filter,opacity,transform] duration-150 ease-[cubic-bezier(0.32,0.72,0,1)] hover:brightness-110 active:scale-[0.94] disabled:opacity-30"
+          className="grid size-6 place-items-center rounded-full bg-accent text-on-accent transition-[filter,opacity,transform] duration-150 ease-[cubic-bezier(0.32,0.72,0,1)] hover:brightness-110 active:scale-[0.94] disabled:opacity-30"
         >
           <CornerDownLeft size={12} strokeWidth={2.25} />
         </button>
       </div>
-      {err && <div className="mt-1 px-3 text-[11px] text-[#fca5a5]">{err}</div>}
+      {err && <div className="mt-1 px-3 text-[11px] text-err-soft">{err}</div>}
     </div>
   );
 }

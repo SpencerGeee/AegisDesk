@@ -8,26 +8,26 @@ import type { RagEvalReport, SessionRow, TelemetryView } from "../../shared/type
 import { Badge, Button, Empty, inputCls, Panel } from "./ui";
 
 type Tone = "ok" | "warn" | "bad" | "info" | undefined;
-const toneCls: Record<NonNullable<Tone>, string> = { ok: "text-emerald", warn: "text-amber", bad: "text-[#f87171]", info: "text-cyan" };
+const toneCls: Record<NonNullable<Tone>, string> = { ok: "text-ok", warn: "text-warn", bad: "text-err", info: "text-accent" };
 
 /** One cell of a hairline-divided stat strip (not a card). */
 function Stat({ label, value, sub, tone, big }: { label: string; value: string; sub?: string; tone?: Tone; big?: boolean }) {
   return (
     <div className="flex flex-col gap-1 px-5 py-4">
       <div className="text-[12px] text-mute">{label}</div>
-      <div className={`tnum font-semibold tracking-[-0.02em] ${big ? "text-[26px] leading-8" : "text-[18px] leading-6"} ${tone ? toneCls[tone] : "text-white"}`}>{value}</div>
+      <div className={`tnum font-semibold tracking-[-0.02em] ${big ? "text-[26px] leading-8" : "text-[18px] leading-6"} ${tone ? toneCls[tone] : "text-zinc-50"}`}>{value}</div>
       {sub && <div className="tnum text-[11.5px] text-mute">{sub}</div>}
     </div>
   );
 }
 
 const SERIES = [
-  { key: "STT", color: "#F59E0B" },
-  { key: "Embed", color: "#6366F1" },
-  { key: "Search", color: "#22D3EE" },
-  { key: "LLM TTFT", color: "#10B981" },
+  { key: "STT", color: "#D9A55B" },
+  { key: "Embed", color: "#8A9BB5" },
+  { key: "Search", color: "#E2703A" },
+  { key: "LLM TTFT", color: "#8DB083" },
 ] as const;
-const axis = { fill: "#8d8d98", fontSize: 11, fontFamily: "Geist Mono Variable" };
+const axis = { fill: "#9a938a", fontSize: 11, fontFamily: "Geist Mono Variable" };
 
 export default function TelemetryBenchmarkPanel() {
   const { selectedId, detail } = useWorkspace();
@@ -84,7 +84,7 @@ export default function TelemetryBenchmarkPanel() {
         }
       >
         {note && (
-          <div className={`mb-4 flex items-center gap-2 text-[12px] ${note.ok ? "text-emerald" : "text-[#f87171]"}`}>
+          <div className={`mb-4 flex items-center gap-2 text-[12px] ${note.ok ? "text-ok" : "text-err"}`}>
             {note.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
             <span className="truncate font-mono text-[11.5px]">{note.text}</span>
           </div>
@@ -121,12 +121,12 @@ export default function TelemetryBenchmarkPanel() {
                 <YAxis tick={axis} tickLine={false} axisLine={false} unit=" ms" width={64} />
                 <Tooltip
                   cursor={{ fill: "rgba(255,255,255,0.03)" }}
-                  contentStyle={{ background: "#121217", border: "1px solid rgba(255,255,255,.12)", borderRadius: 10, fontSize: 12, fontFamily: "Geist Variable", boxShadow: "0 12px 32px -12px rgba(0,0,0,.8)" }}
-                  labelStyle={{ color: "#8d8d98", marginBottom: 4 }}
+                  contentStyle={{ background: "#1a1816", border: "1px solid rgba(255,255,255,.12)", borderRadius: 10, fontSize: 12, fontFamily: "Geist Variable", boxShadow: "0 12px 32px -12px rgba(0,0,0,.8)" }}
+                  labelStyle={{ color: "#9a938a", marginBottom: 4 }}
                   labelFormatter={(l) => `Answer ${l}`}
                   formatter={(v: number) => `${Math.round(v)} ms`}
                 />
-                <Legend iconType="circle" iconSize={7} wrapperStyle={{ fontSize: 12, color: "#a1a1aa", paddingTop: 8 }} />
+                <Legend iconType="circle" iconSize={7} wrapperStyle={{ fontSize: 12, color: "#a39c92", paddingTop: 8 }} />
                 {SERIES.map((x, i) => (
                   <Bar key={x.key} dataKey={x.key} stackId="a" fill={x.color} radius={i === SERIES.length - 1 ? [4, 4, 0, 0] : 0} />
                 ))}
@@ -169,10 +169,10 @@ export default function TelemetryBenchmarkPanel() {
             <tbody className="font-mono text-[12px]">
               {rag.scores.map((r) => {
                 const best = (k: "recall_at_5" | "mrr" | "ndcg_at_5") => r[k] === Math.max(...rag.scores.map((x) => x[k]));
-                const cell = (k: "recall_at_5" | "mrr" | "ndcg_at_5") => <td className={`py-2.5 text-right ${best(k) ? "text-emerald" : "text-zinc-300"}`}>{r[k].toFixed(3)}</td>;
+                const cell = (k: "recall_at_5" | "mrr" | "ndcg_at_5") => <td className={`py-2.5 text-right ${best(k) ? "text-ok" : "text-zinc-300"}`}>{r[k].toFixed(3)}</td>;
                 return (
                   <tr key={r.mode} className="border-t border-hairline">
-                    <td className="py-2.5 font-sans">{r.mode === "hybrid" ? <Badge tone="cyan">Hybrid RRF</Badge> : <span className="text-zinc-300">{r.mode === "bm25" ? "BM25 only" : "Vector only"}</span>}</td>
+                    <td className="py-2.5 font-sans">{r.mode === "hybrid" ? <Badge tone="accent">Hybrid RRF</Badge> : <span className="text-zinc-300">{r.mode === "bm25" ? "BM25 only" : "Vector only"}</span>}</td>
                     {cell("recall_at_5")}
                     {cell("mrr")}
                     {cell("ndcg_at_5")}
@@ -194,11 +194,11 @@ export default function TelemetryBenchmarkPanel() {
           <div className="-mx-2 flex flex-col">
             {sessions.map((x) => (
               <div key={x.id} className="flex items-center gap-3 rounded-[8px] px-2 py-2 text-[12.5px] transition-colors hover:bg-white/[0.03]">
-                <span className={`size-1.5 rounded-full ${x.ended_at ? "bg-zinc-700" : "bg-emerald shadow-[0_0_8px_rgb(16_185_129/0.8)]"}`} />
+                <span className={`size-1.5 rounded-full ${x.ended_at ? "bg-zinc-700" : "bg-ok"}`} />
                 <span className="tnum text-zinc-200">{new Date(x.started_at).toLocaleString()}</span>
-                <Badge tone={x.mode === "bound" ? "cyan" : "zinc"}>{x.mode === "bound" ? "Project-bound" : "Standalone"}</Badge>
+                <Badge tone={x.mode === "bound" ? "accent" : "zinc"}>{x.mode === "bound" ? "Project-bound" : "Standalone"}</Badge>
                 <span className="truncate font-mono text-[11.5px] text-mute">{x.llm_model}</span>
-                {!x.ended_at && <Badge tone="emerald">Live</Badge>}
+                {!x.ended_at && <Badge tone="ok">Live</Badge>}
                 <div className="ml-auto flex gap-1">
                   <Button size="sm" variant="subtle" onClick={() => exportTo(() => api.exportTranscript(x.id, "md"))}><Download size={12} /> .md</Button>
                   <Button size="sm" variant="subtle" onClick={() => exportTo(() => api.exportTranscript(x.id, "json"))}><Download size={12} /> .json</Button>

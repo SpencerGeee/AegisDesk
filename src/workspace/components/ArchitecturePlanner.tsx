@@ -41,10 +41,10 @@ export default function ArchitecturePlanner() {
               {detail.criteria.map((c) => {
                 const on = focus.includes(c.id);
                 return (
-                  <label key={c.id} className={`flex cursor-pointer gap-3 rounded-[8px] px-2 py-2 text-[12.5px] transition-colors ${on ? "bg-cyan/[0.06]" : "hover:bg-white/[0.03]"}`}>
-                    <input type="checkbox" checked={on} onChange={() => toggle(c.id)} className="mt-[3px] size-3.5 shrink-0 accent-cyan-400" />
+                  <label key={c.id} className={`flex cursor-pointer gap-3 rounded-[8px] px-2 py-2 text-[12.5px] transition-colors ${on ? "bg-accent/[0.06]" : "hover:bg-white/[0.03]"}`}>
+                    <input type="checkbox" checked={on} onChange={() => toggle(c.id)} className="mt-[3px] size-3.5 shrink-0 accent-accent" />
                     <span className="leading-relaxed">
-                      <span className="mr-1.5 font-mono text-[11.5px] text-cyan">{c.id}</span>
+                      <span className="mr-1.5 font-mono text-[11.5px] text-accent">{c.id}</span>
                       <span className={on ? "text-zinc-100" : "text-zinc-300"}>{c.requirement_text}</span>
                     </span>
                   </label>
@@ -75,7 +75,7 @@ export default function ArchitecturePlanner() {
                     setViewId(p.id);
                     setHandle(null);
                   }}
-                  className={`flex items-center gap-2.5 rounded-[8px] px-2 py-2 text-left text-[12.5px] transition-colors ${viewId === p.id ? "bg-white/[0.06] text-white" : "text-zinc-300 hover:bg-white/[0.03]"}`}
+                  className={`flex items-center gap-2.5 rounded-[8px] px-2 py-2 text-left text-[12.5px] transition-colors ${viewId === p.id ? "bg-white/[0.06] text-zinc-50" : "text-zinc-300 hover:bg-white/[0.03]"}`}
                 >
                   <History size={14} className="text-mute" />
                   <span className="min-w-0 flex-1 truncate">{p.title}</span>

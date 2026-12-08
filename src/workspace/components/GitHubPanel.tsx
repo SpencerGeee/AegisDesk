@@ -50,7 +50,7 @@ export default function GitHubPanel({ settings, setSettings, save }: { settings:
     >
       {status?.login ? (
         <div className="flex items-center gap-3">
-          <Badge tone="emerald" dot>
+          <Badge tone="ok" dot>
             Signed in as {status.login}
           </Badge>
           <Button size="sm" variant="subtle" className="ml-auto" onClick={() => run(() => api.vaultDelete("github"))}>
@@ -71,11 +71,11 @@ export default function GitHubPanel({ settings, setSettings, save }: { settings:
             </Button>
           </div>
           {code && (
-            <div className="flex items-center gap-3 rounded-[12px] border border-cyan/30 bg-cyan/[0.06] px-3.5 py-3">
+            <div className="flex items-center gap-3 rounded-[12px] border border-accent/30 bg-accent/[0.06] px-3.5 py-3">
               <div className="flex-1 text-[12.5px] text-zinc-300">
                 Enter this code on the GitHub page that just opened (it's on your clipboard). Waiting for approval…
               </div>
-              <button className="flex items-center gap-1.5 font-mono text-[18px] tracking-[0.12em] text-white" onClick={() => copy(code.user_code)} title="Copy code">
+              <button className="flex items-center gap-1.5 font-mono text-[18px] tracking-[0.12em] text-zinc-50" onClick={() => copy(code.user_code)} title="Copy code">
                 {code.user_code} <Copy size={13} className="text-mute" />
               </button>
             </div>

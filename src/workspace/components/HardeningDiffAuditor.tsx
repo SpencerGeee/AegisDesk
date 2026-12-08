@@ -73,7 +73,7 @@ export default function HardeningDiffAuditor() {
         {diff ? (
           <pre className="max-h-80 overflow-auto scroll-thin rounded-[10px] border border-hairline bg-black/40 py-3 font-mono text-[11.5px] leading-5">
             {diff.split("\n").map((l, i) => (
-              <div key={i} className={`px-3 ${l.startsWith("+") && !l.startsWith("+++") ? "bg-emerald/[0.07] text-emerald" : l.startsWith("-") && !l.startsWith("---") ? "bg-crimson/[0.07] text-[#f87171]" : l.startsWith("@@") ? "text-cyan/80" : l.startsWith("diff ") ? "mt-2 border-t border-hairline pt-2 text-zinc-200" : "text-zinc-400"}`}>
+              <div key={i} className={`px-3 ${l.startsWith("+") && !l.startsWith("+++") ? "bg-ok/[0.07] text-ok" : l.startsWith("-") && !l.startsWith("---") ? "bg-err/[0.07] text-err" : l.startsWith("@@") ? "text-accent/80" : l.startsWith("diff ") ? "mt-2 border-t border-hairline pt-2 text-zinc-200" : "text-zinc-400"}`}>
                 {l || " "}
               </div>
             ))}
@@ -88,7 +88,7 @@ export default function HardeningDiffAuditor() {
       </Panel>
 
       {report && (
-        <Panel title="Audit findings" actions={<><Badge>{report.findings.length} findings</Badge><Badge tone="cyan">{report.rubric_updates.length} rubric updates</Badge></>}>
+        <Panel title="Audit findings" actions={<><Badge>{report.findings.length} findings</Badge><Badge tone="accent">{report.rubric_updates.length} rubric updates</Badge></>}>
           <p className="mb-4 max-w-[75ch] text-[13.5px] leading-relaxed text-zinc-200">{report.summary}</p>
           <div className="flex flex-col gap-2">
             {report.findings.map((f, i) => (
@@ -96,10 +96,10 @@ export default function HardeningDiffAuditor() {
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <Badge tone={severityTone(f.severity)} dot>{f.severity}</Badge>
                   <Badge>{f.category}</Badge>
-                  <span className="font-mono text-[12px] text-cyan">{f.file}{f.line ? <span className="text-mute">:{f.line}</span> : ""}</span>
-                  {f.rubric_ids.map((r) => <Badge key={r} tone="cyan">{r}</Badge>)}
+                  <span className="font-mono text-[12px] text-accent">{f.file}{f.line ? <span className="text-mute">:{f.line}</span> : ""}</span>
+                  {f.rubric_ids.map((r) => <Badge key={r} tone="accent">{r}</Badge>)}
                 </div>
-                <div className="text-[13px] font-medium text-white">{f.title}</div>
+                <div className="text-[13px] font-medium text-zinc-50">{f.title}</div>
                 <div className="mt-1 max-w-[80ch] leading-relaxed text-zinc-400">{f.detail}</div>
               </div>
             ))}
@@ -133,8 +133,8 @@ export default function HardeningDiffAuditor() {
               ))}
             </div>
             {exported && (
-              <div role="status" className={`rounded-[10px] border p-4 text-[12.5px] ${exported.git_apply_valid ? "border-emerald/30 bg-emerald/[0.06]" : "border-crimson/30 bg-crimson/[0.06]"}`}>
-                <div className={`flex items-center gap-2 font-medium ${exported.git_apply_valid ? "text-emerald" : "text-[#f87171]"}`}>
+              <div role="status" className={`rounded-[10px] border p-4 text-[12.5px] ${exported.git_apply_valid ? "border-ok/30 bg-ok/[0.06]" : "border-err/30 bg-err/[0.06]"}`}>
+                <div className={`flex items-center gap-2 font-medium ${exported.git_apply_valid ? "text-ok" : "text-err"}`}>
                   {exported.git_apply_valid ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
                   {exported.git_apply_valid ? "Patch passes git apply --check" : "Patch failed validation"}
                 </div>
@@ -166,15 +166,15 @@ function SideBySide({ file }: { file: FilePreview }) {
   const visible = rows.filter((_, i) => changed.some((c) => Math.abs(c - i) <= 3));
   return (
     <div className="overflow-hidden rounded-[10px] border border-hairline bg-black/25">
-      <div className="border-b border-hairline bg-white/[0.02] px-3 py-2 font-mono text-[12px] text-cyan">{file.path}</div>
+      <div className="border-b border-hairline bg-white/[0.02] px-3 py-2 font-mono text-[12px] text-accent">{file.path}</div>
       {file.error ? (
-        <div className="p-3 text-[12.5px] text-[#f87171]">{file.error}</div>
+        <div className="p-3 text-[12.5px] text-err">{file.error}</div>
       ) : (
         <div className="grid max-h-96 grid-cols-2 divide-x divide-hairline overflow-auto scroll-thin font-mono text-[11.5px] leading-5">
           {visible.map((r, i) => (
             <div key={i} className="contents">
-              <div className={`whitespace-pre px-2 ${r.kind === "del" ? "bg-crimson/[0.08] text-[#f87171]" : "text-zinc-400"}`}>{r.left ?? ""}</div>
-              <div className={`whitespace-pre px-2 ${r.kind === "add" ? "bg-emerald/[0.08] text-emerald" : "text-zinc-400"}`}>{r.right ?? ""}</div>
+              <div className={`whitespace-pre px-2 ${r.kind === "del" ? "bg-err/[0.08] text-err" : "text-zinc-400"}`}>{r.left ?? ""}</div>
+              <div className={`whitespace-pre px-2 ${r.kind === "add" ? "bg-ok/[0.08] text-ok" : "text-zinc-400"}`}>{r.right ?? ""}</div>
             </div>
           ))}
         </div>

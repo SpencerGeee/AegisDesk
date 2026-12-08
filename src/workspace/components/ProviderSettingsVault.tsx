@@ -104,7 +104,7 @@ export default function ProviderSettingsVault() {
             {KEYS.map((k) => (
               <div key={k.id} className="flex flex-col gap-1.5 border-t border-hairline px-1 py-3 first:border-t-0 first:pt-0">
                 <div className="flex items-center gap-3">
-                  <span className={`size-2 shrink-0 rounded-full ${vault[k.id] ? "bg-emerald shadow-[0_0_8px_rgb(16_185_129/0.7)]" : "bg-zinc-700"}`} title={vault[k.id] ? "Key stored. Paste a new one to replace it." : "No key"} />
+                  <span className={`size-2 shrink-0 rounded-full ${vault[k.id] ? "bg-ok" : "bg-zinc-700"}`} title={vault[k.id] ? "Key stored. Paste a new one to replace it." : "No key"} />
                   <div className="w-32 shrink-0 leading-tight">
                     <div className="text-[13px] text-zinc-100">{k.label}</div>
                     <div className="text-[11.5px] text-mute">{k.role}</div>
@@ -134,7 +134,7 @@ export default function ProviderSettingsVault() {
                     <Trash2 size={13} />
                   </ConfirmButton>
                 </div>
-                {msg[k.id] && <span className="pl-5 text-[12px] text-[#f87171]">{msg[k.id].text}</span>}
+                {msg[k.id] && <span className="pl-5 text-[12px] text-err">{msg[k.id].text}</span>}
               </div>
             ))}
           </div>
@@ -151,9 +151,9 @@ export default function ProviderSettingsVault() {
                 ] as const
               ).map(([label, ok, miss]) => (
                 <div key={label} className="flex items-center gap-2.5">
-                  {ok ? <CheckCircle2 size={15} className="text-emerald" /> : <CircleDashed size={15} className="text-amber" />}
+                  {ok ? <CheckCircle2 size={15} className="text-ok" /> : <CircleDashed size={15} className="text-warn" />}
                   <span className="text-zinc-200">{label}</span>
-                  <span className={`ml-auto ${ok ? "text-mute" : "text-amber"}`}>{ok ? "Ready" : miss}</span>
+                  <span className={`ml-auto ${ok ? "text-mute" : "text-warn"}`}>{ok ? "Ready" : miss}</span>
                 </div>
               ))}
             </div>
@@ -183,9 +183,9 @@ export default function ProviderSettingsVault() {
                     <div className="flex items-center gap-3">
                       <span className="tnum grid size-6 shrink-0 place-items-center rounded-full border border-hairline font-mono text-[11px] text-mute">{i + 1}</span>
                       <Switch checked={p.enabled} onChange={(v) => updateProvider(i, { enabled: v })} label={`Enable ${p.label}`} />
-                      <span className="text-[13px] font-medium text-white">{p.label}</span>
+                      <span className="text-[13px] font-medium text-zinc-50">{p.label}</span>
                       <Badge>{p.kind}</Badge>
-                      {p.credential_id && <Badge tone={keyed ? "emerald" : "crimson"} dot>{keyed ? "Key stored" : "No key"}</Badge>}
+                      {p.credential_id && <Badge tone={keyed ? "ok" : "err"} dot>{keyed ? "Key stored" : "No key"}</Badge>}
                       <div className="ml-auto flex gap-1">
                         <Button size="sm" variant="subtle" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`Move ${p.label} up`}><ArrowUp size={13} /></Button>
                         <Button size="sm" variant="subtle" disabled={i === settings.providers.length - 1} onClick={() => move(i, 1)} aria-label={`Move ${p.label} down`}><ArrowDown size={13} /></Button>
@@ -205,7 +205,7 @@ export default function ProviderSettingsVault() {
                       <input aria-label={`${p.label} base URL`} className={`${inputCls} font-mono !text-[12px]`} value={p.base_url} onChange={(e) => updateProvider(i, { base_url: e.target.value })} />
                     </div>
                     {m && m.tone !== "busy" && (
-                      <div className={`mt-2 flex items-start gap-1.5 pl-9 text-[12px] ${m.tone === "ok" ? "text-emerald" : "text-[#f87171]"}`}>
+                      <div className={`mt-2 flex items-start gap-1.5 pl-9 text-[12px] ${m.tone === "ok" ? "text-ok" : "text-err"}`}>
                         {m.tone === "ok" ? <CheckCircle2 size={13} className="mt-[2px]" /> : <XCircle size={13} className="mt-[2px]" />}
                         <span className="min-w-0 break-words">{m.text}</span>
                       </div>
@@ -237,7 +237,7 @@ export default function ProviderSettingsVault() {
                 </Field>
                 <Field label="HUD opacity">
                   <div className="flex items-center gap-3">
-                    <input type="range" min={0.3} max={1} step={0.02} value={settings.hud_opacity} onChange={(e) => setSettings({ ...settings, hud_opacity: Number(e.target.value) })} className="flex-1 accent-cyan-400" />
+                    <input type="range" min={0.3} max={1} step={0.02} value={settings.hud_opacity} onChange={(e) => setSettings({ ...settings, hud_opacity: Number(e.target.value) })} className="flex-1 accent-accent" />
                     <span className="tnum w-10 text-right font-mono text-[12px] text-zinc-300">{Math.round(settings.hud_opacity * 100)}%</span>
                   </div>
                 </Field>
@@ -276,7 +276,7 @@ function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: 
       aria-checked={checked}
       aria-label={label}
       onClick={() => onChange(!checked)}
-      className={`relative h-[18px] w-8 shrink-0 rounded-full border transition-colors duration-200 ${checked ? "border-cyan/60 bg-cyan/80" : "border-hairline-strong bg-white/[0.06]"}`}
+      className={`relative h-[18px] w-8 shrink-0 rounded-full border transition-colors duration-200 ${checked ? "border-accent/60 bg-accent/80" : "border-hairline-strong bg-white/[0.06]"}`}
     >
       <span className={`absolute left-0 top-[2px] size-3 rounded-full bg-white shadow-[0_1px_2px_rgb(0_0_0/0.5)] transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] ${checked ? "translate-x-[15px]" : "translate-x-[2px]"}`} />
     </button>

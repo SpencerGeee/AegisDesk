@@ -57,9 +57,9 @@ export default function ReviewAndCommsStudio() {
                   role="tab"
                   aria-selected={kind === k.id}
                   onClick={() => setKind(k.id)}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium transition-colors duration-150 ${kind === k.id ? "bg-white/[0.09] text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]" : "text-mute hover:text-zinc-200"}`}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium transition-colors duration-150 ${kind === k.id ? "bg-white/[0.09] text-zinc-50 shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]" : "text-mute hover:text-zinc-200"}`}
                 >
-                  <k.icon size={13} className={kind === k.id ? "text-cyan" : ""} /> {k.label}
+                  <k.icon size={13} className={kind === k.id ? "text-accent" : ""} /> {k.label}
                 </button>
               ))}
             </div>
@@ -71,7 +71,7 @@ export default function ReviewAndCommsStudio() {
               <input aria-label="Base branch" className={`${inputCls} !h-7 w-24 rounded-r-none font-mono !text-[12px]`} value={base} onChange={(e) => setBase(e.target.value)} />
               <Button size="sm" className="rounded-l-none border-l-0" onClick={() => load("branch")}><GitBranch size={13} /> <span className="font-mono">{base}..HEAD</span></Button>
             </div>
-            <label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border border-hairline bg-white/[0.04] px-2.5 text-[12px] font-medium text-zinc-200 transition-colors hover:border-hairline-strong hover:bg-white/[0.08] focus-within:outline-2 focus-within:outline-cyan/70">
+            <label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border border-hairline bg-white/[0.04] px-2.5 text-[12px] font-medium text-zinc-200 transition-colors hover:border-hairline-strong hover:bg-white/[0.08] focus-within:outline-2 focus-within:outline-accent/70">
               <FileUp size={13} /> Open .diff
               <input type="file" accept=".diff,.patch,.txt" className="sr-only" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setDiff(await f.text()); }} />
             </label>
@@ -103,7 +103,7 @@ export default function ReviewAndCommsStudio() {
                 <button
                   key={h.id}
                   onClick={() => { setViewId(h.id); setHandle(null); }}
-                  className={`flex items-center gap-2.5 rounded-[8px] px-2 py-2 text-left text-[12.5px] transition-colors ${viewId === h.id ? "bg-white/[0.06] text-white" : "text-zinc-300 hover:bg-white/[0.03]"}`}
+                  className={`flex items-center gap-2.5 rounded-[8px] px-2 py-2 text-left text-[12.5px] transition-colors ${viewId === h.id ? "bg-white/[0.06] text-zinc-50" : "text-zinc-300 hover:bg-white/[0.03]"}`}
                 >
                   {h.artifact_type === "client_email" ? <Mail size={14} className="text-mute" /> : <History size={14} className="text-mute" />}
                   <span className="min-w-0 flex-1 truncate">{h.title}</span>
