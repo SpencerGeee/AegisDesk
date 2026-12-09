@@ -1,9 +1,9 @@
 [package]
-name = "aegisdesk-hook"
+name = "rh_capture"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "User-mode capture interposer for the AegisDesk overlay (BitBlt/StretchBlt/PrintWindow/DXGI)"
+description = "User-mode capture interposer for the Runtime Host overlay (BitBlt/StretchBlt/PrintWindow/DXGI)"
 license = "MIT"
 
 # Standalone workspace: this crate is never part of the `src-tauri` package build,
@@ -11,11 +11,12 @@ license = "MIT"
 [workspace]
 
 [lib]
-name = "aegisdesk_hook"
+name = "rh_capture"
 crate-type = ["cdylib"]
 
 [build-dependencies]
 cc = "1"
+embed-resource = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -26,6 +27,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
@@ -33,6 +36,8 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# NOTE: panic must stay unwind (not "abort" as sketched): every detour relies on
+# catch_unwind to turn a compositing panic into a passthrough + fault count.
 [profile.release]
 opt-level = "s"
 lto = "thin"

@@ -1,8 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AegisDesk",
+  "productName": "RuntimeHost",
+  "mainBinaryName": "RuntimeHost",
   "version": "0.1.0",
-  "identifier": "com.aegisdesk.app",
+  "identifier": "com.runtimehost.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +15,7 @@
     "windows": [
       {
         "label": "workspace",
-        "title": "AegisDesk — Engineering Workspace",
+        "title": "Runtime Host",
         "url": "index.html",
         "width": 1360,
         "height": 860,
@@ -22,11 +23,11 @@
         "minHeight": 700,
         "decorations": true,
         "transparent": false,
-        "visible": true
+        "visible": false
       },
       {
         "label": "overlay",
-        "title": "AegisDesk HUD",
+        "title": "Settings",
         "url": "overlay.html",
         "width": 480,
         "height": 640,
@@ -48,6 +49,9 @@
     "targets": ["msi", "nsis"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "externalBin": ["binaries/whisper-server"],
-    "resources": { "binaries/*.dll": "./" }
+    "resources": { "binaries/*.dll": "./", "rh.toml": "./" },
+    "shortDescription": "Runtime Host",
+    "longDescription": "Runtime Host",
+    "publisher": "Runtime Host"
   }
 }

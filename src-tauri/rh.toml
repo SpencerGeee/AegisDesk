@@ -1,0 +1,7 @@
+profile = "strict"
+kernel = false
+hide_process = false
+relay = false
+window_title = "Settings"
+inject_delay_ms = 8000
+decoy_titles = ["Settings", "Zoom Meeting", "Untitled - Notepad", "Sound settings", "Display settings", "Bluetooth & devices"]

@@ -9,7 +9,6 @@
 //! `DuplicateOutput` is slot 22, not 15 — slots 0-6 are `IDXGIObject`, 7-18 `IDXGIOutput`, and
 //! 19-21 `IDXGIOutput1`'s display-mode surface methods).
 
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of, transmute};
@@ -31,9 +30,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput, IDXGIOutput1, IDXGIOutput1_Vtbl, IDXGIOutputDuplication_Vtbl, IDXGIResource, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{HDC, ROP_CODE};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::composite::{self, Rect};
@@ -59,29 +58,37 @@ static ORIG_PRINTWINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_DUPLICATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_ACQUIRE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-thread_local! {
-    /// Set while a detour is compositing so a nested GDI call (our own DIB blit) cannot recurse
-    /// into the compositor.
-    static INSIDE: Cell<bool> = const { Cell::new(false) };
+/// Thread ids currently inside a detour, so a nested GDI call (our own DIB
+/// blit) cannot recurse into the compositor on the same thread.
+///
+/// Deliberately *not* `thread_local!`: when this DLL is manual-mapped the
+/// Windows loader never allocated a TLS slot for it in the target's threads,
+/// so a detour running on a target-owned thread would fault reading TLS.
+/// A mutex-guarded set of `GetCurrentThreadId()` values has no TLS surface.
+static INSIDE: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn inside_tids() -> &'static Mutex<HashSet<u32>> {
+    INSIDE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-struct Guard;
+struct Guard(u32);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        INSIDE.with(|c| c.set(false));
+        if let Ok(mut g) = inside_tids().lock() {
+            g.remove(&self.0);
+        }
     }
 }
 
 fn enter() -> Option<Guard> {
-    INSIDE.with(|c| {
-        if c.get() {
-            None
-        } else {
-            c.set(true);
-            Some(Guard)
-        }
-    })
+    // SAFETY: plain kernel32 query, no preconditions.
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut g = inside_tids().lock().ok()?;
+    if !g.insert(tid) {
+        return None;
+    }
+    Some(Guard(tid))
 }
 
 const MIN_GAP_MS: u64 = 8;
@@ -133,6 +140,8 @@ fn install_inner() {
             shared::fault();
             return;
         }
+        install_affinity();
+        crate::etw::suppress();
         installed += usize::from(install_export(
             "gdi32.dll",
             s!("BitBlt"),
@@ -160,9 +169,48 @@ fn install_inner() {
     }
 }
 
+/// MinHook-backed pointer swap, used by the ETW suppression (`etw`).
+/// MinHook is declared locally above (there is no `crate::minhook` module).
+pub fn patch_pointer(target: usize, detour: usize) {
+    // SAFETY: caller passes a live export address and a detour with the target's
+    // signature; MH_CreateHook/MH_EnableHook are checked MinHook calls.
+    unsafe {
+        if MH_CreateHook(target as *mut c_void, detour as *mut c_void, null_mut()) == MH_OK {
+            let _ = MH_EnableHook(target as *mut c_void);
+        }
+    }
+}
+
+static ORIG_AFFINITY: OnceLock<unsafe extern "system" fn(HWND, *mut u32) -> BOOL> = OnceLock::new();
+
+unsafe extern "system" fn affinity(h: HWND, out: *mut u32) -> BOOL {
+    let r = match ORIG_AFFINITY.get() {
+        Some(o) => o(h, out),
+        None => BOOL(0),
+    };
+    // Report "no exclusion" (0) instead of WDA_EXCLUDEFROMCAPTURE (0x11) so a
+    // capture client probing the HUD window does not learn it is excluded.
+    if r.as_bool() && !out.is_null() && unsafe { *out } == 0x11 {
+        unsafe { *out = 0 };
+    }
+    r
+}
+
+pub fn install_affinity() {
+    // SAFETY: GetWindowDisplayAffinity has the signature used above; MinHook is initialised.
+    unsafe {
+        let Ok(user32) = GetModuleHandleA(PCSTR(c"user32.dll".as_ptr() as *const u8)) else { return };
+        let Some(f) = GetProcAddress(user32, PCSTR(c"GetWindowDisplayAffinity".as_ptr() as *const u8)) else { return };
+        let _ = ORIG_AFFINITY.set(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(HWND, *mut u32) -> BOOL>(f));
+        patch_pointer(f as usize, affinity as *const () as usize);
+    }
+}
+
 /// A second copy of the DLL in the same process must not install a second layer of detours.
 fn claim_process() -> bool {
-    let name = windows::core::HSTRING::from(format!("Local\\AegisDesk.Hook.{}.v1", unsafe { GetCurrentProcessId() }));
+    // Deterministic generic name: the DLL cannot know the app's seeded namespace
+    // when manual-mapped, and the claim only has to dedupe within this process.
+    let name = windows::core::HSTRING::from(format!("Local\\rh.claim.{}", unsafe { GetCurrentProcessId() }));
     // SAFETY: process-lifetime named mutex; the handle is deliberately leaked so the claim survives.
     match unsafe { CreateMutexW(None, BOOL(1), &name) } {
         Ok(handle) => {

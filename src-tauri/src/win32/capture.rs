@@ -3,10 +3,13 @@
 //! The app is the only writer.  The DLL maps the same section read-only (header and frame slots) or
 //! with a single writable counter (faults), so no IPC, window messages or pipes are involved:
 //!
-//! * `Local\AegisDesk.Capture.v2` — seqlock-protected geometry plus two BGRA frame slots.  The app
-//!   renders the HUD with WebView2 `CapturePreview` (which ignores display affinity) and publishes
-//!   the pixels here; the DLL never calls `PrintWindow` on the excluded overlay itself.
-//! * `Local\AegisDesk.CaptureFaults.v2` — one interlocked counter incremented by a detour that
+//! * `Local\<ns>.cap.v2` — seqlock-protected geometry plus two BGRA frame slots (`<ns>` from
+//!   `identity`).  The app renders the HUD with WebView2 `CapturePreview` (which ignores display
+//!   affinity) and publishes the pixels here; the DLL never calls `PrintWindow` on the excluded
+//!   overlay itself.  The DLL discovers the section by enumerating `Local\` for `*.cap.v2` and
+//!   validating `MAGIC` + `reserved[0]` (the namespace hash), since a manual-mapped DLL cannot
+//!   know the seeded namespace a priori.
+//! * `Local\<ns>.capfaults.v2` — one interlocked counter incremented by a detour that
 //!   panicked inside the injected process.
 //!
 //! The pages stay mapped for the lifetime of the app. `teardown()` only disables compositing: the
@@ -24,10 +27,43 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
-/// Geometry/frame page name.  `Local\` scopes it to the interactive session.
-pub const GEOMETRY_NAME: &str = "Local\\AegisDesk.Capture.v2";
+/// Geometry/frame page name.  `Local\` scopes it to the interactive session; the
+/// namespace segment comes from `identity` (configurable, seeded per install).
+pub fn page_name() -> String {
+    crate::identity::object("cap")
+}
 /// Fault counter page name.
-pub const FAULT_NAME: &str = "Local\\AegisDesk.CaptureFaults.v2";
+pub fn fault_page_name() -> String {
+    crate::identity::object("capfaults")
+}
+
+/// FNV-1a of the geometry page name, recorded in `CaptureFrame.reserved[0]` so a
+/// reader (the hook DLL, which discovers the section by enumerating `Local\`) can
+/// confirm it found *this* namespace's page rather than a stale/foreign section.
+fn namespace_hash() -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in page_name().as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+static IMAGE_BASES: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, usize>>> = OnceLock::new();
+
+fn image_bases() -> &'static std::sync::Mutex<std::collections::HashMap<u32, usize>> {
+    IMAGE_BASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn note_image_base(pid: u32, base: usize) {
+    if let Ok(mut g) = image_bases().lock() {
+        g.insert(pid, base);
+    }
+}
+
+pub fn image_base(pid: u32) -> Option<usize> {
+    image_bases().lock().ok().and_then(|g| g.get(&pid).copied())
+}
 /// "ADC2"
 pub const MAGIC: u32 = 0x4144_4332;
 const PAGE_BYTES_HEADER: usize = 4096;
@@ -132,11 +168,11 @@ fn ensure_page() -> bool {
     if guard.is_some() {
         return true;
     }
-    let Some((mapping, view)) = open_page(GEOMETRY_NAME, PAGE_BYTES) else {
+    let Some((mapping, view)) = open_page(&page_name(), PAGE_BYTES) else {
         tracing::warn!("capture: could not create geometry shared page");
         return false;
     };
-    let Some((fault_mapping, faults)) = open_page(FAULT_NAME, PAGE_BYTES_HEADER) else {
+    let Some((fault_mapping, faults)) = open_page(&fault_page_name(), PAGE_BYTES_HEADER) else {
         tracing::warn!("capture: could not create fault shared page");
         // SAFETY: the geometry mapping is still owned by this process.
         unsafe {
@@ -151,6 +187,7 @@ fn ensure_page() -> bool {
         std::ptr::write_bytes(frame as *mut u8, 0, std::mem::size_of::<CaptureFrame>());
         (*frame).magic = MAGIC;
         (*frame).pid = GetCurrentProcessId();
+        (*frame).reserved[0] = namespace_hash();
         let fp = faults.Value as *mut FaultPage;
         std::ptr::write_bytes(fp as *mut u8, 0, std::mem::size_of::<FaultPage>());
         (*fp).magic = MAGIC;
@@ -277,7 +314,7 @@ pub fn fault() {
 /// already exists, so a workspace-only run does not allocate a 75 MB mapping.  Injected DLLs
 /// outlive the app; without this, a crash while live would leave them painting a stale HUD.
 pub fn reset_previous() {
-    let name = HSTRING::from(GEOMETRY_NAME);
+    let name = HSTRING::from(page_name());
     // SAFETY: open-only; a missing section is a no-op.  Only the header is mapped and written, and
     // no publisher is running while the app is starting.
     unsafe {

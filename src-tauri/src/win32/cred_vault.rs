@@ -6,14 +6,12 @@ use windows::Win32::Security::Credentials::{
 };
 use zeroize::Zeroizing;
 
-pub const PREFIX: &str = "AegisDesk:";
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn target(id: &str) -> Vec<u16> {
-    wide(&format!("{PREFIX}{id}"))
+fn target(provider: &str) -> Vec<u16> {
+    crate::identity::cred_target(provider).encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 pub fn write(id: &str, secret: &str) -> anyhow::Result<()> {
@@ -36,7 +34,15 @@ pub fn write(id: &str, secret: &str) -> anyhow::Result<()> {
 }
 
 pub fn read(id: &str) -> anyhow::Result<Option<Zeroizing<String>>> {
-    let t = target(id);
+    // New prefix first; fall back to the pre-rename `AegisDesk:` target so existing
+    // vault entries survive the identity rename (writes always use the new prefix).
+    match read_target(&target(id))? {
+        Some(s) => Ok(Some(s)),
+        None => read_target(&wide(&format!("AegisDesk:{id}"))),
+    }
+}
+
+fn read_target(t: &[u16]) -> anyhow::Result<Option<Zeroizing<String>>> {
     let mut p: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {
         if let Err(e) = CredReadW(PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, 0, &mut p) {

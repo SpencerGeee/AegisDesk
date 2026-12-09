@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, MA_ACTIVATE, MA_NOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WINEVENT_OUTOFCONTEXT,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -222,7 +222,28 @@ pub fn install(raw: isize, on_recover: impl Fn(bool) + Send + Sync + 'static) ->
     let _ = unsafe { SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) };
     LAST_TOPMOST.store(0, Ordering::Relaxed);
     reassert_topmost();
+    start_title_rotation(raw);
     verify(raw)
+}
+
+/// Rotate the HUD title among the configured decoys every ~4 minutes (jittered), so a
+/// long-running session does not keep one static, fingerprintable caption.
+pub fn start_title_rotation(raw: isize) {
+    let _ = std::thread::Builder::new().name("hud-title".into()).spawn(move || loop {
+        let jitter = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis() as u64)
+            .unwrap_or(0)) % 300_000;
+        std::thread::sleep(std::time::Duration::from_millis(240_000 + jitter));
+        if !is_window(raw) {
+            return;
+        }
+        let mut wide: Vec<u16> = crate::identity::next_title().encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let _ = SetWindowTextW(hwnd(raw), windows::core::PCWSTR(wide.as_ptr()));
+        }
+    });
 }
 
 /// Interactive typing mode: the HUD may take keyboard focus and a click may activate it.  Outside

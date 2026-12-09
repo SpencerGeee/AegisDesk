@@ -47,6 +47,10 @@ pub struct HookStatus {
     pub dll_present: bool,
     /// Panics observed inside a detour (fault page, all processes).
     pub faults: u32,
+    /// Cumulative count of processes armed via reflective manual mapping.
+    pub mapped: usize,
+    /// Cumulative count of processes armed via LoadLibrary + PEB unlink fallback.
+    pub unlinked: usize,
 }
 
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -68,7 +72,16 @@ pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let spawned = std::thread::Builder::new().name("capture-inject".into()).spawn(|| {
+    let delay = crate::config::inject_delay_ms(&crate::config::load());
+    let spawned = std::thread::Builder::new().name("capture-inject".into()).spawn(move || {
+        // Startup delay (profile-dependent): arming instantly at process start is a
+        // conspicuous burst next to the browser launch; strict/ghost profiles wait 8 s.
+        let mut slept = 0u64;
+        while slept < delay && LIVE.load(Ordering::Relaxed) {
+            let step = 100.min(delay - slept);
+            std::thread::sleep(Duration::from_millis(step));
+            slept += step;
+        }
         let mut n: u64 = 0;
         while LIVE.load(Ordering::Relaxed) {
             n = n.wrapping_add(1);
@@ -103,6 +116,32 @@ pub fn dll_present() -> bool {
     dll_path().is_some()
 }
 
+/// Base address of a loaded module (by file name, case-insensitive) in another process.
+/// Used by the manual mapper to confirm system DLLs share our load base before IAT writes.
+pub fn module_base(process: HANDLE, name: &str) -> anyhow::Result<usize> {
+    use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
+    let mut mods = [windows::Win32::Foundation::HMODULE::default(); 1024];
+    let mut needed = 0u32;
+    unsafe {
+        EnumProcessModules(process, mods.as_mut_ptr(), (mods.len() * std::mem::size_of::<windows::Win32::Foundation::HMODULE>()) as u32, &mut needed)
+            .map_err(|e| anyhow::anyhow!("EnumProcessModules: {e}"))?;
+    }
+    let count = (needed as usize / std::mem::size_of::<windows::Win32::Foundation::HMODULE>()).min(mods.len());
+    let want = name.to_ascii_lowercase();
+    for m in &mods[..count] {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetModuleBaseNameW(process, *m, &mut buf) };
+        if len == 0 {
+            continue;
+        }
+        let got = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        if got == want {
+            return Ok(m.0 as usize);
+        }
+    }
+    anyhow::bail!("module {name} not found in target")
+}
+
 /// Snapshot for `overlay_get_status`.  Cheap: no process enumeration on the command path.
 pub fn sweep() -> HookStatus {
     let mut s = status().lock().map(|s| s.clone()).unwrap_or_default();
@@ -114,12 +153,19 @@ pub fn sweep() -> HookStatus {
 
 fn sweep_once() -> anyhow::Result<()> {
     let dll = dll_path();
-    let mut next = HookStatus { dll_present: dll.is_some(), app_elevated: elevated(), faults: capture::faults(), ..Default::default() };
-    if dll.is_none() {
+    let prev = status().lock().map(|s| s.clone()).unwrap_or_default();
+    let mut next = HookStatus {
+        dll_present: dll.is_some(),
+        app_elevated: elevated(),
+        faults: capture::faults(),
+        mapped: prev.mapped,
+        unlinked: prev.unlinked,
+        ..Default::default()
+    };
+    let Some(dll) = dll else {
         publish(next);
         return Ok(());
-    }
-    let dll = dll.expect("checked above");
+    };
     let targets = targets();
     let blocklist = blocklist();
     let all = all_visible();
@@ -140,9 +186,13 @@ fn sweep_once() -> anyhow::Result<()> {
         let wanted = all || targets.contains(&name);
         if pid != 0 && pid != me && visible.contains(&pid) && wanted && !blocklist.contains(&name) && !injected.contains(&pid) {
             match inject(pid, dll) {
-                Ok(()) => {
-                    tracing::info!("capture hook injected into {name} ({pid})");
+                Ok(method) => {
+                    tracing::info!("capture hook injected into {name} ({pid}) via {method:?}");
                     injected.insert(pid);
+                    match method {
+                        Method::Mapped => next.mapped += 1,
+                        Method::Unlinked => next.unlinked += 1,
+                    }
                 }
                 Err(InjectError::Elevated) => next.skipped_elevated.push(pid),
                 Err(InjectError::Failed(e)) => tracing::debug!("capture hook: {name} ({pid}) not injected: {e}"),
@@ -174,17 +224,27 @@ fn exe_name(entry: &PROCESSENTRY32W) -> String {
     String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase()
 }
 
-/// `AEGISDESK_HOOK_ALL=1` arms every visible non-blocklisted process instead of the curated list.
-/// Useful on an unfamiliar proctoring client whose image name is not in the list below.
+/// `RH_HOOK_ALL=1` (legacy `AEGISDESK_HOOK_ALL=1`) arms every visible non-blocklisted process
+/// instead of the curated list.  Useful on an unfamiliar proctoring client whose image name is
+/// not in the list below.
 fn all_visible() -> bool {
-    std::env::var("AEGISDESK_HOOK_ALL").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+    std::env::var("RH_HOOK_ALL")
+        .or_else(|_| std::env::var("AEGISDESK_HOOK_ALL"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 /// Default target set: browsers, meeting clients, recorders, remote-support tools and the
 /// proctoring / assessment clients that render their own windows.  `AEGISDESK_HOOK_TARGETS`
 /// replaces the list (comma separated).
 fn targets() -> HashSet<String> {
-    if let Ok(raw) = std::env::var("AEGISDESK_HOOK_TARGETS") {
+    if let Some(cfg) = crate::config::load().hook_targets {
+        let custom: HashSet<String> = cfg.iter().map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()).collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
+    if let Ok(raw) = std::env::var("RH_HOOK_TARGETS").or_else(|_| std::env::var("AEGISDESK_HOOK_TARGETS")) {
         let custom: HashSet<String> = raw.split(',').map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()).collect();
         if !custom.is_empty() {
             return custom;
@@ -281,11 +341,13 @@ fn blocklist() -> HashSet<String> {
         "dwm.exe",
         "audiodg.exe",
         "aegisdesk.exe",
+        "runtimhost.exe",
+        "runtimehost.exe",
     ]
     .into_iter()
     .map(String::from)
     .collect();
-    if let Ok(raw) = std::env::var("AEGISDESK_HOOK_BLOCKLIST") {
+    if let Ok(raw) = std::env::var("RH_HOOK_BLOCKLIST").or_else(|_| std::env::var("AEGISDESK_HOOK_BLOCKLIST")) {
         out.extend(raw.split(',').map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()));
     }
     out
@@ -346,17 +408,24 @@ fn dll_path() -> Option<&'static Path> {
     DLL_PATH
         .get_or_init(|| {
             let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Some(p) = std::env::var_os("AEGISDESK_HOOK_DLL") {
+            if let Some(p) = std::env::var_os("RH_HOOK_DLL").or_else(|| std::env::var_os("AEGISDESK_HOOK_DLL")) {
                 candidates.push(PathBuf::from(p));
             }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("rh_capture.dll"));
                     candidates.push(dir.join("aegisdesk_hook.dll"));
                 }
             }
             if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("binaries").join("rh_capture.dll"));
                 candidates.push(cwd.join("binaries").join("aegisdesk_hook.dll"));
+                candidates.push(cwd.join("src-tauri").join("binaries").join("rh_capture.dll"));
                 candidates.push(cwd.join("src-tauri").join("binaries").join("aegisdesk_hook.dll"));
+                candidates.push(cwd.join("capture-hook").join("target").join("x86_64-pc-windows-msvc").join("release").join("rh_capture.dll"));
+                candidates.push(cwd.join("src-tauri").join("capture-hook").join("target").join("x86_64-pc-windows-msvc").join("release").join("rh_capture.dll"));
+                candidates.push(cwd.join("capture-hook").join("target").join("release").join("rh_capture.dll"));
+                candidates.push(cwd.join("src-tauri").join("capture-hook").join("target").join("release").join("rh_capture.dll"));
                 candidates.push(cwd.join("capture-hook").join("target").join("release").join("aegisdesk_hook.dll"));
                 candidates.push(cwd.join("src-tauri").join("capture-hook").join("target").join("release").join("aegisdesk_hook.dll"));
             }
@@ -376,7 +445,16 @@ impl From<anyhow::Error> for InjectError {
     }
 }
 
-fn inject(pid: u32, dll: &Path) -> Result<(), InjectError> {
+#[derive(Debug, Clone, Copy)]
+enum Method {
+    Mapped,
+    Unlinked,
+}
+
+fn inject(pid: u32, dll: &Path) -> Result<Method, InjectError> {
+    if std::env::var("RH_FORCE_LOADLIBRARY").map(|v| v == "1").unwrap_or(false) {
+        return inject_loadlibrary(pid, dll);
+    }
     let access = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
     // SAFETY: plain process-handle Win32 calls; every handle is closed on every path.
     unsafe {
@@ -384,50 +462,76 @@ fn inject(pid: u32, dll: &Path) -> Result<(), InjectError> {
             Ok(h) => h,
             Err(e) => return Err(if is_access_denied(&e) { InjectError::Elevated } else { InjectError::Failed(e.into()) }),
         };
-        let result = inject_with(process, dll);
+        let result = (|| -> anyhow::Result<Method> {
+            match crate::win32::manual_map::map(process, dll) {
+                Ok(mapped) => {
+                    capture::note_image_base(pid, mapped.base);
+                    Ok(Method::Mapped)
+                }
+                Err(map_err) => {
+                    tracing::debug!("manual map failed for {pid}: {map_err:#}; falling back to LoadLibrary");
+                    load_library(process, dll)?;
+                    if let Ok(base) = module_base(process, &dll.file_name().unwrap_or_default().to_string_lossy()) {
+                        crate::win32::peb_unlink::unlink(process, base).ok();
+                        capture::note_image_base(pid, base);
+                    }
+                    Ok(Method::Unlinked)
+                }
+            }
+        })();
         let _ = CloseHandle(process);
-        result
+        result.map_err(InjectError::Failed)
     }
 }
 
-unsafe fn inject_with(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
+fn inject_loadlibrary(pid: u32, dll: &Path) -> Result<Method, InjectError> {
+    let access = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
+    unsafe {
+        let process = match OpenProcess(access, false, pid) {
+            Ok(h) => h,
+            Err(e) => return Err(if is_access_denied(&e) { InjectError::Elevated } else { InjectError::Failed(e.into()) }),
+        };
+        let r = (|| -> anyhow::Result<Method> {
+            load_library(process, dll)?;
+            if let Ok(base) = module_base(process, &dll.file_name().unwrap_or_default().to_string_lossy()) {
+                crate::win32::peb_unlink::unlink(process, base).ok();
+                capture::note_image_base(pid, base);
+            }
+            Ok(Method::Unlinked)
+        })();
+        let _ = CloseHandle(process);
+        r.map_err(InjectError::Failed)
+    }
+}
+
+unsafe fn load_library(process: HANDLE, dll: &Path) -> anyhow::Result<()> {
     let mut wow64 = BOOL(0);
     if IsWow64Process(process, &mut wow64).is_ok() && wow64.as_bool() {
-        // The DLL is x64; a 32-bit target needs a second build.
-        return Err(InjectError::Failed(anyhow::anyhow!("32-bit target")));
+        anyhow::bail!("32-bit target");
     }
     let mut path: Vec<u16> = dll.as_os_str().encode_wide().collect();
     path.push(0);
     let bytes = path.len() * std::mem::size_of::<u16>();
     let remote = VirtualAllocEx(process, None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if remote.is_null() {
-        return Err(InjectError::Failed(Error::from_win32().into()));
+        return Err(Error::from_win32().into());
     }
     let written = windows::Win32::System::Diagnostics::Debug::WriteProcessMemory(process, remote, path.as_ptr() as *const c_void, bytes, None);
     if let Err(e) = written {
         let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-        return Err(InjectError::Failed(e.into()));
+        return Err(e.into());
     }
-    let kernel32 = match GetModuleHandleW(&HSTRING::from("kernel32.dll")) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-            return Err(InjectError::Failed(e.into()));
-        }
-    };
-    let load_library = GetProcAddress(kernel32, s!("LoadLibraryW"));
-    let Some(load_library) = load_library else {
+    let kernel32 = GetModuleHandleW(&HSTRING::from("kernel32.dll"))?;
+    let Some(load_library) = GetProcAddress(kernel32, s!("LoadLibraryW")) else {
         let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-        return Err(InjectError::Failed(anyhow::anyhow!("LoadLibraryW not found")));
+        anyhow::bail!("LoadLibraryW not found");
     };
-    let start: LPTHREAD_START_ROUTINE = Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut c_void) -> u32>(
-        load_library,
-    ));
+    let start: LPTHREAD_START_ROUTINE = Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut c_void) -> u32>(load_library));
     let thread = match CreateRemoteThread(process, None, 0, start, Some(remote), 0, None) {
         Ok(t) => t,
         Err(e) => {
             let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-            return Err(InjectError::Failed(e.into()));
+            return Err(e.into());
         }
     };
     let waited = WaitForSingleObject(thread, 10_000);
@@ -436,11 +540,10 @@ unsafe fn inject_with(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
     let _ = CloseHandle(thread);
     let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
     if waited != WAIT_OBJECT_0 {
-        return Err(InjectError::Failed(anyhow::anyhow!("remote thread timed out")));
+        anyhow::bail!("remote thread timed out");
     }
-    // LoadLibraryW returns an HMODULE; the low DWORD is the thread exit code.
     if exit_code == 0 {
-        return Err(InjectError::Failed(anyhow::anyhow!("LoadLibraryW failed in target")));
+        anyhow::bail!("LoadLibraryW failed in target");
     }
     Ok(())
 }
@@ -455,6 +558,7 @@ mod tests {
 
     #[test]
     fn default_targets_are_lowercase_exe_names() {
+        std::env::remove_var("RH_HOOK_TARGETS");
         std::env::remove_var("AEGISDESK_HOOK_TARGETS");
         let t = targets();
         assert!(t.contains("chrome.exe"));

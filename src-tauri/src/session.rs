@@ -76,6 +76,7 @@ pub struct LiveRuntime {
     current_stream: Mutex<Option<String>>,
     /// Session Q/A memory for follow-ups ("and why not X?"), newest last, capped at 6.
     qa: Arc<Mutex<VecDeque<(String, String)>>>,
+    relay: Option<Arc<crate::net_relay::Relay>>,
 }
 
 fn emit_status(app: &AppHandle, st: &Arc<Mutex<LiveStatus>>) {
@@ -156,6 +157,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         return Ok(rt.session.clone());
     }
     let settings = state.settings().await;
+    let cfg = crate::config::load();
     let (brief, brief_hash) = match &project_id {
         Some(pid) => {
             let (b, h) = crate::workspace::engine::freeze_brief(&state, pid).await?;
@@ -214,6 +216,33 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     publish_overlay_geometry(app);
     crate::win32::inject::start();
     let _ = app.emit("hook:status", crate::win32::inject::sweep());
+    // Kernel driver (optional): hide this process only when the driver is present *and*
+    // its hooks are installed; otherwise stay visible rather than half-hide.
+    if cfg.kernel.unwrap_or(false) {
+        if crate::win32::kernel::available() && crate::win32::kernel::hooks_installed() {
+            if cfg.hide_process.unwrap_or(true) {
+                crate::win32::kernel::hide_self();
+            }
+        } else {
+            tracing::warn!("kernel driver not available; process stays visible");
+        }
+    }
+    // Loopback relay (optional): `start()` binds listeners and spawns accept loops, so
+    // awaiting it returns immediately — awaiting a spawned handle would hang launch.
+    let relay = if cfg.relay.unwrap_or(false) {
+        match crate::net_relay::start(crate::net_relay::HOSTS).await {
+            Ok(r) => {
+                tracing::info!("net relay listening on loopback: {:?}", r.map);
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!("net relay failed to start: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if locked || !settings.safety_autohide {
         overlay.show()?;
     } else {
@@ -253,6 +282,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         status: status.clone(),
         current_stream: Mutex::new(None),
         qa: Arc::new(Mutex::new(VecDeque::new())),
+        relay,
     };
 
     // 700 ms affinity watchdog (PRD §4.3 StealthDegraded → ReassertAffinity).  The reconciler knows
@@ -840,6 +870,10 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     }
     // Hooks stay installed in the target processes but idle: `enabled` is cleared and the geometry
     // is zeroed.  Removing detours live is riskier than leaving them as passthrough.
+    crate::win32::kernel::clear();
+    if let Some(r) = &rt.relay {
+        r.shutdown();
+    }
     crate::win32::inject::stop();
     crate::win32::capture::teardown();
     stealth::teardown();

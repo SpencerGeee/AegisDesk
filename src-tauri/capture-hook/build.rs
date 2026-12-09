@@ -37,6 +37,13 @@ fn main() {
     }
     build.compile("minhook");
 
+    // Version info for rh_capture.dll. The resource lives beside the app crate
+    // (`src-tauri/resources/`), i.e. one level up from this crate — the sketch's
+    // `../../resources/...` would resolve to the repo root and not exist.
+    let rc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("resources").join("version_dll.rc");
+    embed_resource::compile(rc.to_str().unwrap_or("resources/version_dll.rc"), embed_resource::NONE);
+
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", rc.display());
     println!("cargo:rerun-if-changed=build.rs");
 }

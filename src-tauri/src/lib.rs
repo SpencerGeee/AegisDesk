@@ -1,5 +1,8 @@
 //! Command registry, tray and window orchestration.
+pub mod config;
 pub mod db;
+pub mod identity;
+pub mod net_relay;
 pub mod llm;
 pub mod session;
 pub mod state;
@@ -572,8 +575,11 @@ fn show_workspace(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Identity/config must exist before bootstrap (WebView2 folder, titles) or any window.
+    let config = config::load();
+    identity::init(&config);
     // DPI awareness and WebView2 flags must be set before Tauri creates either window.
-    win32::bootstrap::init();
+    win32::bootstrap::init(&config);
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     // Managed on the Builder, not in setup(): config windows exist before setup runs, and their first
     // invoke (project_list) would otherwise race the DB open ("state not managed").
@@ -597,6 +603,8 @@ pub fn run() {
                 let _ = w.set_title(&format!("{} — Workspace", win32::bootstrap::display_name()));
             }
             workspace::engine::kick_backfill(app.handle()); // resume vectors left unfinished by a previous run
+            // Ghost profile: no tray icon at all (session hotkeys / CLI launch still work).
+            if crate::config::load().profile != crate::config::Profile::Ghost {
             let open = MenuItem::with_id(app, "open", "Open Workspace", true, None::<&str>)?;
             let overlay = MenuItem::with_id(app, "overlay", "Launch Live Overlay (standalone)", true, None::<&str>)?;
             let close = MenuItem::with_id(app, "close_overlay", "Close Overlay", true, None::<&str>)?;
@@ -626,6 +634,7 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            }
 
             // CLI: `aegisdesk --mode overlay` → Mode B standalone without the workspace.
             let args: Vec<String> = std::env::args().collect();

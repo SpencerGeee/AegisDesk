@@ -72,6 +72,8 @@ export interface HookStatus {
   app_elevated: boolean;
   dll_present: boolean;
   faults: number;
+  mapped: number;
+  unlinked: number;
 }
 export interface LiveSession {
   id: string; project_id: string | null; mode: "standalone" | "bound"; stt_backend: string;

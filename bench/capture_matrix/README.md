@@ -61,6 +61,14 @@ For every row:
 | 9 | ShareX screen capture | BitBlt | Present, composited | | requires hook |
 | 10 | ShareX `PrintWindow` | GDI | Present, composited | | requires hook |
 | 11 | Game Bar recording | WGC | Absent | | |
+| 12 | `chrome://conflicts` with hook armed | none | No `rh_capture.dll` listed | | |
+| 13 | `stealth-audit.ps1 -Check Modules` | none | No injected module | | |
+| 14 | `stealth-audit.ps1 -Check Process` | none | No product-named process | | |
+| 15 | `stealth-audit.ps1 -Check Objects` | none | No namespaced object | | |
+| 16 | `stealth-audit.ps1 -Check Tcp` | none | Loopback peers only | | |
+| 17 | LockDown Browser launched with app running | none | No close-apps prompt | | |
+| 18 | `stealth-audit.ps1 -Check Hidden` | driver | App absent from `Get-Process` and WMI | | |
+| 19 | `stealth-audit.ps1 -Check Driver` | driver | Service running, module hidden | | |
 
 Rows 8–10 pass only with the hook staged and the pill green. Their pass criterion
 is fidelity to the screen, not absence. A black rectangle where the HUD should

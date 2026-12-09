@@ -1,8 +1,9 @@
 # The DLL is x64-only: MinHook is vendored for x64 and the injector refuses
 # 32-bit targets.  A static CRT keeps the DLL self-contained (no VC++ runtime
-# redistributable requirement inside somebody else's process).
+# redistributable requirement inside somebody else's process) — essential for
+# the manual mapper, which cannot rely on the target having the CRT loaded.
 [build]
 target = "x86_64-pc-windows-msvc"
 
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/FIXED:NO", "-C", "link-arg=/DYNAMICBASE"]

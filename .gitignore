@@ -2,6 +2,7 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/capture-hook/target/
+driver/out/
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
 src-tauri/gen/

@@ -20,19 +20,22 @@ static KEEP_AWAKE: AtomicBool = AtomicBool::new(false);
 static KEEP_AWAKE_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Run before any window is created (ideally before the tracing subscriber and Tauri builder).
-pub fn init() {
+pub fn init(cfg: &crate::config::Config) {
     INIT.get_or_init(|| {
+        crate::identity::init(cfg);
         set_dpi_awareness();
         configure_webview2();
     });
 }
 
 /// Tray tooltip / user-visible name.  `AEGISDESK_DISPLAY_NAME` lets an operator use a neutral label
-/// without recompiling; the default stays the product name.
+/// without recompiling; the default is the configured identity title.
 pub fn display_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| std::env::var("AEGISDESK_DISPLAY_NAME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "AegisDesk".into()))
-        .as_str()
+    NAME.get_or_init(|| {
+        std::env::var("AEGISDESK_DISPLAY_NAME").ok().filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(crate::identity::static_title)
+    }).as_str()
 }
 
 fn set_dpi_awareness() {
@@ -89,10 +92,11 @@ fn configure_webview2() {
 }
 
 fn user_data_dir() -> PathBuf {
-    std::env::var_os("AEGISDESK_WEBVIEW2_DATA")
+    std::env::var_os("RH_WEBVIEW2_DATA")
+        .or_else(|| std::env::var_os("AEGISDESK_WEBVIEW2_DATA"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("AegisDesk").join("WebView2")))
-        .unwrap_or_else(|| std::env::temp_dir().join("AegisDesk").join("WebView2"))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(crate::identity::app_dir_name()).join("WebView2")))
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::identity::app_dir_name()).join("WebView2"))
 }
 
 /// Hold the display and system awake while a live session is running.  The state is thread-scoped in
