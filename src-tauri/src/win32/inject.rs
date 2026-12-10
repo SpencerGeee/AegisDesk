@@ -234,9 +234,11 @@ fn all_visible() -> bool {
         .unwrap_or(false)
 }
 
-/// Default target set: browsers, meeting clients, recorders, remote-support tools and the
+/// Default target set: meeting clients, recorders, remote-support tools and the
 /// proctoring / assessment clients that render their own windows.  `AEGISDESK_HOOK_TARGETS`
-/// replaces the list (comma separated).
+/// replaces the list (comma separated).  Browsers are deliberately absent: Chromium-class
+/// browsers do capture/GPU work in child processes, so detours in the visible browser
+/// process never composite anything — they only corrupt/hang the browser (see `blocklist()`).
 fn targets() -> HashSet<String> {
     if let Some(cfg) = crate::config::load().hook_targets {
         let custom: HashSet<String> = cfg.iter().map(|s| normalize_exe(s.trim())).filter(|s| !s.is_empty()).collect();
@@ -251,14 +253,6 @@ fn targets() -> HashSet<String> {
         }
     }
     [
-        // browsers
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "firefox.exe",
-        "opera.exe",
-        "vivaldi.exe",
-        "iexplore.exe",
         // meeting / call clients
         "zoom.exe",
         "teams.exe",
@@ -325,7 +319,17 @@ fn targets() -> HashSet<String> {
     .collect()
 }
 
-/// Never touch these, even when a user override matches by accident.
+/// Never touch these, even when a user override matches by accident.  The sweep checks this
+/// list after the target/override/`RH_HOOK_ALL` match, so it wins over every override.
+///
+/// Browsers are hard-blocked (not merely absent from the defaults): a manual-mapped DLL plus
+/// MinHook detours on D3D11/DXGI/GDI/`NtQuerySystemInformation` inside Chromium's *browser*
+/// process hangs or crashes Edge/Chrome — creating a hardware D3D11 device and a desktop
+/// duplication there fights Chromium's own GPU-process init, and the detours outlive this app
+/// inside Edge's long-lived background process, so the browser stays broken across window
+/// closes until every `msedge.exe` (or the machine) is restarted.  Browser capture happens in
+/// GPU/network child processes this injector never targeted anyway, and WGC capture honours
+/// display affinity without any hook, so excluding browsers costs no compositing ability.
 fn blocklist() -> HashSet<String> {
     let mut out: HashSet<String> = [
         "system",
@@ -343,6 +347,15 @@ fn blocklist() -> HashSet<String> {
         "aegisdesk.exe",
         "runtimhost.exe",
         "runtimehost.exe",
+        // browsers / WebView2 hosts: multi-process, never inject (see above)
+        "msedge.exe",
+        "chrome.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "firefox.exe",
+        "iexplore.exe",
+        "msedgewebview2.exe",
     ]
     .into_iter()
     .map(String::from)
@@ -561,7 +574,6 @@ mod tests {
         std::env::remove_var("RH_HOOK_TARGETS");
         std::env::remove_var("AEGISDESK_HOOK_TARGETS");
         let t = targets();
-        assert!(t.contains("chrome.exe"));
         assert!(t.contains("lockdowndbrowser.exe"));
         assert!(t.iter().all(|n| n.ends_with(".exe")));
     }
@@ -570,6 +582,27 @@ mod tests {
     fn normalize_adds_extension() {
         assert_eq!(normalize_exe("OBS64"), "obs64.exe");
         assert_eq!(normalize_exe("obs64.exe"), "obs64.exe");
+    }
+
+    #[test]
+    fn browsers_are_never_targets() {
+        std::env::remove_var("RH_HOOK_TARGETS");
+        std::env::remove_var("AEGISDESK_HOOK_TARGETS");
+        let t = targets();
+        let b = blocklist();
+        for name in [
+            "msedge.exe",
+            "chrome.exe",
+            "brave.exe",
+            "opera.exe",
+            "vivaldi.exe",
+            "firefox.exe",
+            "iexplore.exe",
+            "msedgewebview2.exe",
+        ] {
+            assert!(!t.contains(name), "{name} must not be a default target");
+            assert!(b.contains(name), "{name} must be hard-blocked even for custom targets / RH_HOOK_ALL");
+        }
     }
 
     #[test]

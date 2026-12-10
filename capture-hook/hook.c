@@ -29,11 +29,21 @@ static DWORD WINAPI Worker(LPVOID p)
     Hide_AddPid(GetCurrentProcessId());
 
     g_ready = 1;
-    Hide_Enable(TRUE);
+    /* The hide detours (NtQuerySystemInformation buffer rewriting,
+       EnumWindows/FindWindow spoofing, ...) must NOT be live just because
+       this DLL is loaded: they stay installed in the target process long
+       after the app exits, and an always-on buffer-rewriting detour is
+       enough to hang/corrupt an innocent target (e.g. a browser).
+       Follow the session flag instead, so a closed/idle session leaves
+       every detour a passthrough. */
+    Hide_Enable(FALSE);
 
     for (;;) {
         HudMeta m;
-        if (Hud_Meta(&m) && m.hwndCount > 0) Hide_SetHwnds(m.hwnds, m.hwndCount);
+        if (Hud_Meta(&m)) {
+            Hide_Enable(m.enabled != 0);
+            if (m.hwndCount > 0) Hide_SetHwnds(m.hwnds, m.hwndCount);
+        }
         Sleep(400);
     }
     return 0;

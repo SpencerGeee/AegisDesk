@@ -20,7 +20,7 @@
 static ULONG   g_pids[MAXT];   static volatile LONG g_pidCount;
 static HWND    g_hwnds[16];    static volatile LONG g_hwndCount;
 static WCHAR   g_files[8][260]; static volatile LONG g_fileCount;
-static BOOLEAN g_on;
+static volatile BOOLEAN g_on; /* written by Worker, read by detours on other threads */
 
 /* Benign decoy title returned for the HUD instead of a blank string: a
    blank row in Chrome's getDisplayMedia picker is more suspicious than
@@ -80,7 +80,19 @@ static LONG NTAPI HookQSI(ULONG cls, PVOID buf, ULONG len, PULONG ret)
         MOD_HDR *hd = buf; PUCHAR arr = (PUCHAR)buf + sizeof(ULONG);
         ULONG kept = 0;
         for (ULONG i = 0; i < hd->Count; i++) {
-            MOD_ENTRY *m = (MOD_ENTRY *)(arr + (SIZE_T)i * sizeof(*m));
+            MOD_ENTRY *m;
+            SIZE_T nameLen = 0;
+            /* hd->Count and FullPathName are caller-buffer data: never read
+               past *ret, and never strstr an unterminated name — both turn a
+               truncated module list into an access violation in the target. */
+            if (sizeof(ULONG) + (SIZE_T)(i + 1) * sizeof(MOD_ENTRY) > *ret) break;
+            m = (MOD_ENTRY *)(arr + (SIZE_T)i * sizeof(*m));
+            while (nameLen < sizeof(m->FullPathName) && m->FullPathName[nameLen]) nameLen++;
+            if (nameLen == sizeof(m->FullPathName)) { /* unterminated: keep entry, don't scan it */
+                if (kept != i) memmove(arr + (SIZE_T)kept * sizeof(*m), m, sizeof(*m));
+                kept++;
+                continue;
+            }
             if (strstr(m->FullPathName, "rh_capture") || strstr(m->FullPathName, "AegisDesk")) continue;
             if (kept != i) memmove(arr + (SIZE_T)kept * sizeof(*m), m, sizeof(*m));
             kept++;
@@ -92,7 +104,9 @@ static LONG NTAPI HookQSI(ULONG cls, PVOID buf, ULONG len, PULONG ret)
         HDR *hd = buf; PUCHAR arr = (PUCHAR)buf + sizeof(ULONG);
         ULONG es = (cls == 16) ? 0x18 : 0x28, pidOff = (cls == 16) ? 0 : 8, kept = 0;
         for (ULONG i = 0; i < hd->Count; i++) {
-            PUCHAR row = arr + (SIZE_T)i * es;
+            PUCHAR row;
+            if (sizeof(ULONG) + (SIZE_T)(i + 1) * es > *ret) break; /* rows must fit the returned buffer */
+            row = arr + (SIZE_T)i * es;
             if (PidHidden(*(ULONG *)(row + pidOff))) continue;
             if (kept != i) memmove(arr + (SIZE_T)kept * es, row, es);
             kept++;

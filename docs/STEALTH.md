@@ -126,8 +126,14 @@ failure, not a hook failure.
 - `capture.rs` publishes the overlay's physical client rect and the enable flag;
   the page exists before the first show and survives teardown, so DLLs already
   loaded in other processes never read a dead mapping.
-- `inject.rs` sweeps every 2.4–3.6 s, injects `aegisdesk_hook.dll` into visible
-  browsers/recorders by image name, and reports pids, elevation skips and faults.
+- `inject.rs` sweeps every 2.4–3.6 s, injects `rh_capture.dll` into visible
+  meeting/recorder clients by image name, and reports pids, elevation skips and faults.
+  Browsers (Edge/Chrome/Firefox/…) and WebView2 hosts are hard-blocklisted: they are
+  multi-process, capture happens in their GPU child processes, and detours in the browser
+  process hang/crash the browser and persist in its background process after the window
+  closes (the "only a reboot fixes Edge" failure). The blocklist wins over custom target
+  lists and `RH_HOOK_ALL`. In the DLL, the hide detours now follow the session `enabled`
+  flag instead of being live for the target process's whole lifetime.
 - The DLL detours `BitBlt`, `StretchBlt`, `PrintWindow`, `DuplicateOutput` and
   `AcquireNextFrame`, then composites the published HUD into the captured frame
   (clipped and scaled), never onto a screen DC.
