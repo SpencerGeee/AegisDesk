@@ -212,7 +212,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     });
     // Arm the capture hook before the first show.  `set_live` creates the shared page the DLL
     // reads; the injector then arms itself in browsers/recorders already running.
-    crate::win32::capture::set_live(true);
+    crate::win32::capture::set_live(crate::config::composite(&cfg));
     publish_overlay_geometry(app);
     crate::win32::inject::start();
     let _ = app.emit("hook:status", crate::win32::inject::sweep());
@@ -859,6 +859,7 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
 pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     let state = app.state::<AppState>();
     let Some(rt) = state.live.lock().await.take() else { return Ok(None) };
+    crate::stealth::typer::abort();
     rt.stop.store(true, Ordering::Relaxed);
     for t in &rt.tasks {
         t.abort();
@@ -1098,6 +1099,16 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                         let _ = w.unminimize();
                         let _ = w.set_focus();
                     }
+                }
+                TypeAnswer => {
+                    // C = paste (clipboard, visible in the replay), V = type
+                    // (SendInput, invisible). Remember the foreground window
+                    // now: a global hotkey does not focus the HUD, so this is
+                    // still the target editor. The HUD then forwards its
+                    // current answer text to `stealth_type`, which restores
+                    // this window before the first keystroke.
+                    crate::stealth::focus::remember();
+                    let _ = app.emit("hud:command", "type_answer");
                 }
                 Hud(cmd) => {
                     let _ = app.emit("hud:command", cmd);

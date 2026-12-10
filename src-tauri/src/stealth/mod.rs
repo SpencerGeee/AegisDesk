@@ -4,6 +4,8 @@
 //! `win32::manual_map` / `win32::inject` and the clipboard; these modules are
 //! public API for the modes that need them (see docs/STEALTH.md).
 pub mod deslop;
+pub mod focus;
 pub mod inject;
 pub mod similarity;
 pub mod typer;
+pub mod typing;

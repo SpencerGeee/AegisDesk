@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type * as T from "./types";
 
 export type AnswerTrigger = "manual_audio" | "vision_shot" | "ocr_only";
 
@@ -19,6 +20,12 @@ export async function triggerAnswer(trigger: AnswerTrigger, promptOverride?: str
 }
 
 export const copyText = (text: string) => invoke<number>("overlay_copy", { text });
+
+/** Type `text` into the foreground editor via SendInput (Ctrl+Shift+V). The backend
+ *  deslops/prepares unless `raw`, restores the remembered foreground window, and
+ *  aborts on focus change — see `stealth::typing`. */
+export const typeAnswerText = (text: string, raw = false) =>
+  invoke<T.StealthTypeReport>("stealth_type", { text, raw });
 
 export const setPeek = (on: boolean) => invoke<boolean>("overlay_peek", { on });
 

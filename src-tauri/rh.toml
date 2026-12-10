@@ -23,17 +23,19 @@ objects       = ["\\BaseNamedObjects\\AegisDesk.Capture.v3"]
 registry      = ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\RhMon"]
 
 [typing]
-wpm            = 58
-typo_rate      = 0.024
-pause_punct    = true
-autopair       = true
-autoindent     = true
-review_pass    = true
-identifier_jitter = true
-skip_autopair  = true
-skip_autoidnt  = true
+wpm              = 62.0   # 45 slow / 62 normal / 120 when time is short
+typo_rate        = 0.022
+pause_punct      = true
+autopair         = false  # true only if you verified the editor autopairs
+autoindent       = false  # true only for editors that re-indent
+review           = true
+spaces_for_tab   = 4
+prefer_code      = true
+flatten_markdown = true
+max_chars        = 20000
 
 [composite]
-hud_fps       = 25
-opacity       = 230
-dock          = "bottom-right"
+enabled         = true    # false = HUD also invisible to DXGI/BitBlt/OBS
+hud_fps         = 25
+opacity         = 230
+dock            = "bottom-right"

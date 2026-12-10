@@ -64,6 +64,8 @@ export interface StealthStatus {
   excluded_from_capture: boolean; click_through_enabled: boolean; panic_hidden: boolean; opacity: number;
   last_verified_unix_ms: number; dwm_recovery_count: number;
 }
+/** Result of `stealth_type`, mirrored from `stealth::typer::Report`. */
+export interface StealthTypeReport { keystrokes: number; chars: number; ms: number; aborted: boolean; reason: string | null }
 /** Capture-hook state mirrored from `win32::inject::HookStatus`. */
 export interface HookStatus {
   injected: number[];

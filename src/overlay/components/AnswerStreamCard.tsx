@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import StreamMarkdown from "../../shared/StreamMarkdown";
 import { useEvent, useLlmStream } from "../../shared/ipc";
 import { extractCitations, ms, usd } from "../../shared/format";
-import { copyText } from "../../shared/live-actions";
+import { copyText, typeAnswerText } from "../../shared/live-actions";
 import { useShallow } from "zustand/react/shallow";
 import { useLive } from "../../shared/stores/live";
 
@@ -11,6 +11,7 @@ export const KEYS: [string, string][] = [
   ["Ctrl ⇧ Space", "Answer"],
   ["Ctrl ⇧ Enter", "Ask (type)"],
   ["Ctrl ⇧ C", "Copy answer"],
+  ["Ctrl ⇧ V", "Type answer"],
   ["Ctrl ⇧ A", "Auto-solve"],
   ["Alt `", "Peek (hold)"],
   ["Ctrl ⇧ S", "Vision"],
@@ -66,9 +67,22 @@ export default function AnswerStreamCard() {
     }
   };
 
-  // Global hotkey lands here rather than in the parent so the copy never needs prop drilling.
+  // C = paste (clipboard copy above, visible in the replay); V = type (SendInput).
+  const doType = async () => {
+    if (!full) return;
+    try {
+      const report = await typeAnswerText(full, false);
+      if (report.aborted) console.warn("typing stopped:", report.reason);
+    } catch (e) {
+      console.warn("typing stopped:", e);
+    }
+  };
+
+  // Global hotkeys land here rather than in the parent so copy/type never need prop drilling.
+  // The backend `remember()`s the foreground editor before emitting `type_answer`.
   useEvent("hud:command", (cmd) => {
     if (cmd === "copy_answer") void doCopy();
+    if (cmd === "type_answer") void doType();
   });
 
   if (!answer && !past.length) return null;
