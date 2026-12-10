@@ -33,7 +33,16 @@ pub async fn stealth_type(text: String, raw: Option<bool>) -> Result<typer::Repo
     if prepared.is_empty() {
         return Err("nothing to type".into());
     }
-    let cut: String = prepared.chars().take(c.max_chars).collect();
+    // Truncate on a line boundary so a capped answer never ends mid-line.
+    let cut: String = if prepared.chars().count() > c.max_chars {
+        let mut s: String = prepared.chars().take(c.max_chars).collect();
+        if let Some(i) = s.rfind('\n') {
+            s.truncate(i);
+        }
+        s
+    } else {
+        prepared
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         // Never type into our own HUD: hand focus back to the editor first and

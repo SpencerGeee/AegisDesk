@@ -339,6 +339,13 @@ unsafe extern "system" fn win_event_proc(_hook: HWINEVENTHOOK, event: u32, h: HW
         }
     }
     if event == EVENT_SYSTEM_FOREGROUND {
+        // The typer needs the window the user came from. Record every non-HUD
+        // foreground here: the hotkey-time `remember()` is a no-op whenever the
+        // HUD itself is foreground, which is the normal "read then type" flow.
+        let raw = h.0 as isize;
+        if raw != 0 && !targets().contains(&raw) {
+            crate::stealth::focus::remember_raw(raw);
+        }
         // Cheap, no Win32 calls on the blocked path: reads two atomics and returns.
         reassert_topmost();
     }

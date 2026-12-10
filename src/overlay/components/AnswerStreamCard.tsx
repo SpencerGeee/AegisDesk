@@ -70,6 +70,12 @@ export default function AnswerStreamCard() {
   // C = paste (clipboard copy above, visible in the replay); V = type (SendInput).
   const doType = async () => {
     if (!full) return;
+    // Never type a half-streamed answer: wait for it to finish (archived
+    // answers viewed via prev/next are complete by definition).
+    if (!old && !s.done) {
+      console.warn("answer still streaming");
+      return;
+    }
     try {
       const report = await typeAnswerText(full, false);
       if (report.aborted) console.warn("typing stopped:", report.reason);
@@ -79,7 +85,8 @@ export default function AnswerStreamCard() {
   };
 
   // Global hotkeys land here rather than in the parent so copy/type never need prop drilling.
-  // The backend `remember()`s the foreground editor before emitting `type_answer`.
+  // The backend `remember()`s the foreground editor before emitting `type_answer`, and the
+  // WinEvent foreground hook keeps the last non-HUD window remembered for the read-then-type flow.
   useEvent("hud:command", (cmd) => {
     if (cmd === "copy_answer") void doCopy();
     if (cmd === "type_answer") void doType();

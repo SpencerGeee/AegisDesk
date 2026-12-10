@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
@@ -35,6 +35,19 @@ pub fn remember() {
     }
     if let Ok(mut g) = PREV.lock() {
         *g = Some(h.0 as isize);
+    }
+}
+
+/// Store a handle the caller already knows is not ours (WinEvent foreground path).
+pub fn remember_raw(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    if is_own_process(HWND(raw as *mut core::ffi::c_void)) {
+        return;
+    }
+    if let Ok(mut g) = PREV.lock() {
+        *g = Some(raw);
     }
 }
 
@@ -88,14 +101,14 @@ pub fn restore_previous() -> Result<(), String> {
             let me = unsafe { GetCurrentThreadId() };
             if fg_tid != 0 && fg_tid != me {
                 unsafe {
-                    let _ = AttachThreadInput(me, fg_tid, true);
+                    let _ = AttachThreadInput(me, fg_tid, BOOL(1));
                 }
                 unsafe {
                     let _ = SetForegroundWindow(h);
                 }
                 let ok = poll_foreground(h, 200);
                 unsafe {
-                    let _ = AttachThreadInput(me, fg_tid, false);
+                    let _ = AttachThreadInput(me, fg_tid, BOOL(0));
                 }
                 if ok {
                     return Ok(());
