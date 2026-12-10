@@ -1,103 +1,99 @@
-#include "Hooks.h"
-/* No <winioctl.h>: in kernel mode CTL_CODE/FILE_DEVICE_UNKNOWN/METHOD_BUFFERED/
-   FILE_ANY_ACCESS come from wdm.h; the UM header conflicts with it (macro
-   redefinitions, DWORD) when both are visible. */
+#include "RhMon.h"
 
-#define RH_DEVICE L"\\Device\\RhMon"
-#define RH_LINK   L"\\DosDevices\\RhMon"
+/* Fixes vs. the original sketch: input buffers are length-checked before
+   dereference, the catch-all dispatch completes unknown devices instead of
+   forwarding to a possibly-NULL lower device, and a failed hide/fs/nsi/reg
+   init no longer leaves the driver half-registered (Unload tolerates it). */
 
-/* Function codes 0x800/0x801/0x802 — the Rust client (win32/kernel.rs) must
-   use exactly 0x00222000 / 0x00222004 / 0x00222008. */
-#define RH_IOCTL_SET_PID  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define RH_IOCTL_CLEAR    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define RH_IOCTL_STATUS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+PDRIVER_OBJECT g_DriverObj = NULL;
+ULONG RhmonServiceIndex = MAXULONG;
+static PDEVICE_OBJECT g_Control = NULL;
+static BOOLEAN g_Fs, g_Nsi, g_Hide, g_Reg;
 
-typedef struct _RH_STATUS {
-    ULONG HooksInstalled;
-    ULONG HidePid;
-    ULONG HideDriverModule;
-} RH_STATUS;
-
-static NTSTATUS Dispatch(PDEVICE_OBJECT dev, PIRP irp)
+static NTSTATUS RhmonControl(PDEVICE_OBJECT dev, PIRP irp)
 {
-    UNREFERENCED_PARAMETER(dev);
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
-    NTSTATUS s = STATUS_SUCCESS;
-    ULONG done = 0;
+    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG outLen = 0;
+    PVOID buf = irp->AssociatedIrp.SystemBuffer;
+    UNREFERENCED_PARAMETER(dev);
 
-    switch (sp->MajorFunction) {
-    case IRP_MJ_CREATE:
-    case IRP_MJ_CLOSE:
-        break;
-    case IRP_MJ_DEVICE_CONTROL:
-        if (sp->Parameters.DeviceIoControl.IoControlCode == RH_IOCTL_SET_PID) {
-            if (sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(ULONG)) {
-                InterlockedExchange(&g_State.HidePid, (LONG)*(ULONG*)irp->AssociatedIrp.SystemBuffer);
-            } else s = STATUS_BUFFER_TOO_SMALL;
-        } else if (sp->Parameters.DeviceIoControl.IoControlCode == RH_IOCTL_CLEAR) {
-            InterlockedExchange(&g_State.HidePid, 0);
-        } else if (sp->Parameters.DeviceIoControl.IoControlCode == RH_IOCTL_STATUS) {
-            if (sp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(RH_STATUS)) {
-                RH_STATUS* st = irp->AssociatedIrp.SystemBuffer;
-                st->HooksInstalled = (ULONG)g_State.HooksInstalled;
-                st->HidePid = (ULONG)g_State.HidePid;
-                st->HideDriverModule = (ULONG)g_State.HideDriverModule;
-                done = sizeof(RH_STATUS);
-            } else s = STATUS_BUFFER_TOO_SMALL;
-        } else s = STATUS_INVALID_DEVICE_REQUEST;
-        break;
-    default:
-        s = STATUS_INVALID_DEVICE_REQUEST;
+    if (sp->MajorFunction == IRP_MJ_CREATE || sp->MajorFunction == IRP_MJ_CLOSE) {
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
     }
-
-    irp->IoStatus.Status = s;
-    irp->IoStatus.Information = done;
+    if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
+        ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+        switch (sp->Parameters.DeviceIoControl.IoControlCode) {
+        case IOCTL_RHMON_ENABLE:   st = STATUS_SUCCESS; break;
+        case IOCTL_RHMON_ADD_PID:
+            st = (inLen >= sizeof(ULONG) && buf) ? RhmonHidePid(*(PULONG)buf) : STATUS_BUFFER_TOO_SMALL;
+            break;
+        case IOCTL_RHMON_DEL_PID:
+            st = (inLen >= sizeof(ULONG) && buf) ? RhmonUnhidePid(*(PULONG)buf) : STATUS_BUFFER_TOO_SMALL;
+            break;
+        case IOCTL_RHMON_ADD_FILE:
+            st = (inLen >= sizeof(RHMON_NAME) && buf) ? RhmonAddFile((PRHMON_NAME)buf) : STATUS_BUFFER_TOO_SMALL;
+            break;
+        case IOCTL_RHMON_DEL_FILE:
+            st = (inLen >= sizeof(RHMON_NAME) && buf) ? RhmonDelFile((PRHMON_NAME)buf) : STATUS_BUFFER_TOO_SMALL;
+            break;
+        case IOCTL_RHMON_STATE:
+            if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(RHMON_STATE) || !buf) { st = STATUS_BUFFER_TOO_SMALL; break; }
+            RhmonGetState((PRHMON_STATE)buf);
+            outLen = sizeof(RHMON_STATE);
+            st = STATUS_SUCCESS;
+            break;
+        }
+    }
+    irp->IoStatus.Status = st;
+    irp->IoStatus.Information = outLen;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return s;
+    return st;
 }
 
-static VOID Unload(PDRIVER_OBJECT drv)
+static NTSTATUS RhmonDispatch(PDEVICE_OBJECT dev, PIRP irp)
 {
-    RhRemoveHooks();
-    RhObUnregister();
-    UNICODE_STRING link;
-    RtlInitUnicodeString(&link, RH_LINK);
-    IoDeleteSymbolicLink(&link);
-    if (drv->DeviceObject) IoDeleteDevice(drv->DeviceObject);
+    if (dev == g_Control)  return RhmonControl(dev, irp);
+    if (g_FsFilter && dev == g_FsFilter)  return RhmonFsDispatch(dev, irp);
+    if (g_NsiFilter && dev == g_NsiFilter) return RhmonNsiDispatch(dev, irp);
+    irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static VOID RhmonUnload(PDRIVER_OBJECT drv)
+{
+    UNICODE_STRING dos = RTL_CONSTANT_STRING(RHMON_DOS_NAME);
+    UNREFERENCED_PARAMETER(drv);
+    if (g_Reg)  { RhmonTeardownReg();  g_Reg = FALSE; }
+    if (g_Hide) { RhmonTeardownHide(); g_Hide = FALSE; }
+    if (g_Nsi)  { RhmonTeardownNsi();  g_Nsi = FALSE; }
+    if (g_Fs)   { RhmonTeardownFs();   g_Fs = FALSE; }
+    if (g_Control) { IoDeleteSymbolicLink(&dos); IoDeleteDevice(g_Control); g_Control = NULL; }
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
 {
+    UNICODE_STRING dev = RTL_CONSTANT_STRING(RHMON_DEVICE_NAME);
+    UNICODE_STRING dos = RTL_CONSTANT_STRING(RHMON_DOS_NAME);
+    NTSTATUS st;
     UNREFERENCED_PARAMETER(reg);
-    RtlZeroMemory(&g_State, sizeof(g_State));
-    g_State.HideDriverModule = 1;
 
-    UNICODE_STRING dev, link;
-    PDEVICE_OBJECT obj = NULL;
-    RtlInitUnicodeString(&dev, RH_DEVICE);
-    RtlInitUnicodeString(&link, RH_LINK);
+    g_DriverObj = drv;
+    drv->DriverUnload = RhmonUnload;
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) drv->MajorFunction[i] = RhmonDispatch;
 
-    NTSTATUS s = IoCreateDevice(drv, 0, &dev, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &obj);
-    if (!NT_SUCCESS(s)) return s;
-    s = IoCreateSymbolicLink(&link, &dev);
-    if (!NT_SUCCESS(s)) { IoDeleteDevice(obj); return s; }
+    st = IoCreateDevice(drv, 0, &dev, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &g_Control);
+    if (!NT_SUCCESS(st)) return st;
+    st = IoCreateSymbolicLink(&dos, &dev);
+    if (!NT_SUCCESS(st)) { IoDeleteDevice(g_Control); g_Control = NULL; return st; }
 
-    drv->MajorFunction[IRP_MJ_CREATE] = Dispatch;
-    drv->MajorFunction[IRP_MJ_CLOSE] = Dispatch;
-    drv->MajorFunction[IRP_MJ_DEVICE_CONTROL] = Dispatch;
-    drv->DriverUnload = Unload;
-
-    s = RhObRegister();
-    if (!NT_SUCCESS(s)) { IoDeleteSymbolicLink(&link); IoDeleteDevice(obj); return s; }
-
-    s = RhInstallHooks();
-    if (!NT_SUCCESS(s)) {
-        RhObUnregister();
-        IoDeleteSymbolicLink(&link);
-        IoDeleteDevice(obj);
-        return s;
-    }
-
-    obj->Flags &= ~DO_DEVICE_INITIALIZING;
+    if (NT_SUCCESS(RhmonInitHide())) { g_Hide = TRUE; RhmonScrubUnloaded(); }
+    if (NT_SUCCESS(RhmonInitFs()))  g_Fs = TRUE;
+    if (NT_SUCCESS(RhmonInitNsi())) g_Nsi = TRUE;
+    if (NT_SUCCESS(RhmonInitReg())) g_Reg = TRUE;
+    ClearFlag(g_Control->Flags, DO_DEVICE_INITIALIZING);
     return STATUS_SUCCESS;
 }

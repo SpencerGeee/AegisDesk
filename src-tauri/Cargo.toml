@@ -62,6 +62,7 @@ lopdf = "0.34"
 
 # Mode B
 ringbuf = "0.4"
+rand = "0.8" # stealth::typer pacing
 hound = "3.5"
 ort = { version = "=2.0.0-rc.9", default-features = false, features = ["download-binaries"] }
 ort-sys = { version = "=2.0.0-rc.9", default-features = false } # pin: rc.9 ort needs matching sys crate
@@ -83,6 +84,7 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse", # SendInput for stealth::typer
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",          # SetProcessDpiAwarenessContext
     "Win32_UI_Accessibility",  # SetWinEventHook

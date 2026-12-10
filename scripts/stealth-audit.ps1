@@ -1,9 +1,13 @@
 #requires -Version 5.1
 param(
-  [string[]]$Check = @('Windows','Process','Modules','Objects','Tcp','Driver','Hidden'),
+  [string[]]$Check = @('Windows','Process','Modules','Objects','Tcp','Driver','Hidden','State','Dirs','Services','Affinity','EnumWindows','Rwx','Mz'),
   [Alias('Pid')][int]$ProcessId = 0,
+  [Alias('AppPid')][int]$AppPid = 0,
+  [int]$HudHwnd = 0,
   [string]$Ns = 'rh'
 )
+if ($AppPid -ne 0) { $ProcessId = $AppPid }
+. (Join-Path $PSScriptRoot 'audit-lib.ps1')
 $ErrorActionPreference = 'Stop'
 
 Add-Type @'
@@ -123,6 +127,57 @@ if ($Check -contains 'Hidden') {
   $app = Get-Process RuntimeHost -ErrorAction SilentlyContinue
   $wmi = Get-CimInstance Win32_Process -Filter "Name='RuntimeHost.exe'" -ErrorAction SilentlyContinue
   Report 'Hidden' (($null -eq $app) -and ($null -eq $wmi)) "getprocess=$([bool]$app) wmi=$([bool]$wmi)"
+}
+
+# --- spec checklist groups -------------------------------------------------
+
+if ($Check -contains 'State') {
+  $st = Get-RhMonState
+  if ($null -eq $st) {
+    Report 'State' $false 'IOCTL_RHMON_STATE unreachable (\\.\RhMon not openable)'
+  } else {
+    Report 'State' ($st.Calibrated -eq 1 -and $st.Pids -ge 1 -and $st.Files -ge 5) `
+      "calibrated=$($st.Calibrated) linksOff=0x$($st.LinksOffset.ToString('X')) pids=$($st.Pids) files=$($st.Files) dirHits=$($st.DirHits) nsiHits=$($st.NsiHits) obStrips=$($st.ObStrips)"
+  }
+}
+
+if ($Check -contains 'Dirs') {
+  $appdata = cmd /c "dir /a /b `"$env:LOCALAPPDATA`"" 2>$null
+  $drvEnum = Get-ChildItem "$env:SystemRoot\System32\drivers" -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq 'rhmon.sys' }
+  $drvPath = Test-Path "$env:SystemRoot\System32\drivers\rhmon.sys"
+  Report 'Dirs' ((-not ($appdata | Select-String 'AegisDesk')) -and
+                 (-not $drvEnum) -and $drvPath) `
+    "appdataAegisDesk=$([bool]($appdata | Select-String 'AegisDesk')) driverEnumerated=$([bool]$drvEnum) driverPath=$drvPath"
+}
+
+if ($Check -contains 'Services') {
+  $svc = Get-ChildItem HKLM:\SYSTEM\CurrentControlSet\Services -ErrorAction SilentlyContinue |
+    Where-Object { $_.PSChildName -eq 'RhMon' }
+  $mod = $null
+  if ($ProcessId -ne 0) {
+    $mod = Get-CimInstance Win32_LoadedModule -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like 'rh_capture*' }
+  }
+  Report 'Services' ((-not $svc) -and (-not $mod)) "serviceVisible=$([bool]$svc) moduleVisible=$([bool]$mod)"
+}
+
+if ($Check -contains 'Affinity' -and $HudHwnd -ne 0) {
+  $a = Get-Affinity ([IntPtr]$HudHwnd)
+  Report 'Affinity' ($a -eq 0) "affinity=0x$($a.ToString('X')) (expect WDA_NONE=0 for a hidden HUD; the live overlay carries 0x11)"
+}
+
+if ($Check -contains 'EnumWindows' -and $HudHwnd -ne 0) {
+  Report 'EnumWindows' (-not (Test-EnumWindows ([IntPtr]$HudHwnd))) "hud=$HudHwnd visible=$(Test-EnumWindows ([IntPtr]$HudHwnd))"
+}
+
+if ($Check -contains 'Rwx' -and $ProcessId -ne 0) {
+  $r = Get-RwxRegions $ProcessId
+  Report 'Rwx' ($r.Count -eq 0) "rwxPrivate=$($r.Count)"
+}
+
+if ($Check -contains 'Mz' -and $ProcessId -ne 0) {
+  Report 'Mz' (-not (Test-MzHeader $ProcessId)) 'mzAtBase=' + (Test-MzHeader $ProcessId)
 }
 
 "`n$fail failure(s)"

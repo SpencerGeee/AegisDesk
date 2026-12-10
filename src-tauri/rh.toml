@@ -1,3 +1,6 @@
+# Live config (read by src/config.rs) + stealth redesign sections consumed by
+# src/stealth/* and scripts/*. Top-level keys are the app's; the tables below
+# are the rhmon/capture-hook redesign identity/typing/composite settings.
 profile = "strict"
 kernel = false
 hide_process = false
@@ -5,3 +8,29 @@ relay = false
 window_title = "Settings"
 inject_delay_ms = 8000
 decoy_titles = ["Settings", "Zoom Meeting", "Untitled - Notepad", "Sound settings", "Display settings", "Bluetooth & devices"]
+
+[identity]
+exe_name      = "RuntimeHost.exe"
+dll_name      = "rh_capture.dll"
+driver_name   = "rhmon.sys"
+window_title  = ["Settings", "Untitled - Notepad", "Mail"]
+rotate_ms     = 45000
+
+[hide]
+processes     = ["RuntimeHost.exe", "whisper-cli.exe"]
+paths         = ["%LOCALAPPDATA%\\AegisDesk", "%SystemRoot%\\System32\\drivers\\rhmon.sys"]
+objects       = ["\\BaseNamedObjects\\AegisDesk.Capture.v3"]
+registry      = ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\RhMon"]
+
+[typing]
+wpm           = 62
+typo_rate     = 0.022
+burst_max     = 3
+pause_punct   = true
+skip_autopair = true
+skip_autoidnt = true
+
+[composite]
+hud_fps       = 25
+opacity       = 230
+dock          = "bottom-right"

@@ -60,9 +60,11 @@ $env:LIB = @(
 $src = Join-Path $PSScriptRoot '..\driver\rhmon'
 $out = Join-Path $PSScriptRoot '..\driver\out'
 New-Item -ItemType Directory -Force $out | Out-Null
+# link below globs $out\*.obj — stale objects from older source sets must not link in.
+Remove-Item "$out\*.obj" -Force -ErrorAction SilentlyContinue
 
 & "$msvc\cl.exe" /nologo /c /W4 /WX /GS- /kernel /D_KERNEL /D_AMD64_ /DAMD64 /DWIN32=100 /D_WIN64 /DNT=1 /DNTDDI_VERSION=0x0A000007 `
-  /Fo"$out\\" "$src\Driver.c" "$src\Hooks.c" "$src\Hide.c" "$src\Obcb.c" "$src\Ldisasm.c"
+  /Fo"$out\\" "$src\Driver.c" "$src\Hide.c" "$src\FsFilter.c" "$src\Nsi.c" "$src\Reg.c"
 if ($LASTEXITCODE) { throw 'compile failed' }
 
 & "$msvc\link.exe" /nologo /DRIVER /SUBSYSTEM:NATIVE /OUT:"$out\rhmon.sys" /ENTRY:DriverEntry /MACHINE:X64 `

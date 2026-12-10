@@ -135,6 +135,76 @@ failure, not a hook failure.
   green/amber/red from `hook` in `overlay_get_status`.
 - Full design, build steps and limits: [`docs/HOOK.md`](HOOK.md).
 
+## Kernel + C-hook layer (`driver/rhmon/`, `capture-hook/`, `src/stealth/`)
+
+The redesign spec adds a second tier on top of the user-mode hook above. It is
+**compile-verified but not runtime-verified**: the driver is unsigned, this
+host has no WDK installed by default, and no checklist item that needs a
+signed/test-signed boot was run here. Do not treat any of it as proven until
+the checklist below passes on an HVCI-off and an HVCI-on machine.
+
+- **`driver/rhmon/` (v2)** — replaces the old inline-hook driver (`Hooks.c`/
+  `Obcb.c`/`Ldisasm.c`, deleted). DKOM unlink of the ActiveProcessLinks entry
+  (`Hide.c`, calibrated offset), an NTFS directory filter for hidden names
+  (`FsFilter.c`), an NSI filter for hidden pids (`Nsi.c`), a registry
+  pre-enumerate callback that skips the `RhMon` service key (`Reg.c`), and a
+  control device (`Driver.c`) exposing
+  `IOCTL_RHMON_{ENABLE=0x801, ADD_PID=0x802, DEL_PID=0x803, ADD_FILE=0x804, DEL_FILE=0x805, STATE=0x806}`.
+  The old Rust client codes (`0x800/0x801/0x802`) were migrated in
+  `win32/kernel.rs`; `hooks_installed()` now means "driver calibrated".
+  Build: `scripts/driver-build.ps1` (WDK 26100; NuGet package extract +
+  `RH_WDK_ROOT` works where no Kits install exists). **Unload/reload stress
+  is unverified — DKOM unlink + filter detach under load is the classic
+  BSOD risk; test on a throwaway VM first.**
+- **`capture-hook/` (C reference hook)** — a C/MinHook rewrite of the Rust
+  hook (`docs/HOOK.md`), built by `scripts/build-hook-c.ps1` into
+  `capture-hook/build/rh_capture.dll`. It speaks the spec's v3 shared page
+  (`Local\AegisDesk.Capture.v3`), **not** the app's published v2 page
+  (`Local\<ns>.cap.v2`) — so it is inert until the app publishes v3, and it
+  is deliberately **not** staged into `src-tauri/binaries` (that would break
+  the working Rust hook silently). The app's live hook remains
+  `src-tauri/capture-hook/` (Rust); `scripts/build-hook.ps1` is unchanged.
+- **`src/stealth/`** — `deslop` (LLM preamble/fence cleanup), `typer`
+  (SendInput human-paced typing), `inject` (section-map + PEB unlink +
+  header scrub helpers). Public API, unit-tested; not yet wired into a
+  command. The app's injection path remains `win32::inject` + manual map.
+- **`src-tauri/rh.toml`** now also carries `[identity]` / `[hide]` /
+  `[typing]` / `[composite]` tables; the top-level keys `config.rs` reads
+  are unchanged.
+- **`scripts/stealth-audit.ps1`** gained `State` (IOCTL state incl.
+  `Calibrated`), `Dirs`, `Services`, `Affinity`, `EnumWindows`, `Rwx`, `Mz`
+  groups, backed by `scripts/audit-lib.ps1`. `Test-Composite -Mode DxgiDup|Wgc`
+  honestly reports it cannot be driven from the audit process.
+- **`scripts/cleanup-artifacts.ps1`** removes Prefetch/AegisDesk artefacts
+  (best-effort).
+- `scripts/driver-install.ps1` / `driver-uninstall.ps1` already matched the
+  spec (service `rhmon`, demand start); kept as-is.
+
+Spec bugs fixed during implementation (each is documented at the top of its
+file): DKOM relink stored entry values instead of neighbours; `g_Files`
+copied into a NULL buffer; JS-style comments in C; filter devices created
+but never attached (`IoAttachDeviceToDeviceStack`); `PsLoadedModuleList`
+needs `&`; `ntifs.h` (not `ntddk.h`) for the process/thread APIs;
+`REG_ENUMERATE_KEY_INFORMATION` has no `CompleteName` (path resolved via
+`ObQueryNameString`); C hook read `IoStatusBlock.Information` as a buffer
+pointer and used a wrong `NtQueryDirectoryFile` signature; `DuplicateOutput`
+is vtable slot 22, not 9; HUD blend added full source instead of
+alpha-weighting; Rust `inject` zeroed remote memory from our own address
+space and used an undersized `PROCESS_BASIC_INFORMATION`; C hook headers
+shadowed SDK `<dxgi.h>`/`<d3d11.h>` includes.
+
+### Remaining checklist (needs signing, reboots, real clients)
+
+Items 1–4 and the build half of 5 in the spec checklist are done
+(typecheck/tests/build, clippy, both hook builds, driver build). Everything
+from item 6 on (testsigning/HVCI boots, 20× driver load/unload, 8 h soak,
+Zoom/Teams/Meet/OBS/Chrome share captures, Codility/HackerRank mock runs,
+HVCI-on repetition, cleanup/uninstall verification) is **not verified** and
+must run on sacrificial machines. In particular, item 27 in the spec
+("opens by full path") conflicts with item 26's directory hiding only if
+the filter rejects opens — it does not; but both directions are unproven
+until run.
+
 ## Acceptance gates
 
 | Gate | Pass condition |

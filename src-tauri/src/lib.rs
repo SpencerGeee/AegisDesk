@@ -6,6 +6,7 @@ pub mod net_relay;
 pub mod llm;
 pub mod session;
 pub mod state;
+pub mod stealth;
 pub mod stt;
 pub mod telemetry;
 pub mod win32;

@@ -3,8 +3,9 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %Provider%
+DriverVer   = 12/09/2026,1.0.0.0
 CatalogFile = rhmon.cat
-DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12
@@ -27,8 +28,9 @@ CopyFiles = RhMon_Copy
 [RhMon_Copy]
 rhmon.sys
 
+[DefaultInstall.NT.Services]
 [RhMon_Install.NT.Services]
-AddService = rhmon, 0x00000002, RhMon_Service
+AddService = RhMon, 0x00000002, RhMon_Service
 
 [RhMon_Service]
 DisplayName    = %ServiceName%
@@ -41,4 +43,4 @@ ServiceBinary  = %12%\rhmon.sys
 DiskName    = "Runtime Host Monitor Installation Disk"
 Provider    = "Runtime Host"
 DeviceName  = "Runtime Host Monitor"
-ServiceName = "Runtime Host Monitor"
+ServiceName = "RhMon"
