@@ -397,6 +397,18 @@ pub fn faults() -> u32 {
 mod tests {
     use super::*;
 
+    /// The v2 page is process-global mutable state: tests that publish to it,
+    /// tear it down, or read its header back must not run concurrently, or a
+    /// sibling test's publish/teardown lands between this test's publish and
+    /// its assertions (observed flake: frame_len mismatch).
+    static PAGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn page_lock() -> std::sync::MutexGuard<'static, ()> {
+        PAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn frame_is_stable_across_the_abi() {
         // The DLL asserts the same size at load time; keep this honest in CI.
@@ -408,6 +420,7 @@ mod tests {
 
     #[test]
     fn publish_frame_round_trips_the_active_slot() {
+        let _g = page_lock();
         let pixels: Vec<u8> = (0..(4 * 4 * 4) as u8).collect();
         assert!(publish_frame(&pixels, 4, 4));
         let guard = slot().lock().unwrap();
@@ -428,6 +441,7 @@ mod tests {
 
     #[test]
     fn publish_frame_rejects_oversize_and_short_input() {
+        let _g = page_lock();
         assert!(!publish_frame(&[], 0, 1));
         assert!(!publish_frame(&[0; 4], MAX_FRAME_W + 1, 1));
         assert!(!publish_frame(&[0; 4], 2, 2));
@@ -435,6 +449,7 @@ mod tests {
 
     #[test]
     fn teardown_without_a_page_is_harmless() {
+        let _g = page_lock();
         teardown();
         let _ = faults();
     }
