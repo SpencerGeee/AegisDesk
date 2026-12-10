@@ -860,6 +860,7 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     let state = app.state::<AppState>();
     let Some(rt) = state.live.lock().await.take() else { return Ok(None) };
     crate::stealth::typer::abort();
+    crate::stealth::focus::forget();
     rt.stop.store(true, Ordering::Relaxed);
     for t in &rt.tasks {
         t.abort();

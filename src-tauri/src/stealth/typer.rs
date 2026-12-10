@@ -130,7 +130,6 @@ fn send(evs: &[INPUT]) -> Result<(), String> {
             evs.len()
         ));
     }
-    SENT.fetch_add(evs.len() as u32, Ordering::SeqCst);
     Ok(())
 }
 
@@ -158,7 +157,8 @@ fn scan_of(vk: VIRTUAL_KEY) -> u16 {
 }
 
 fn press_char(c: char) -> Result<(), String> {
-    match resolve(c) {
+    // Count one per keypress, not per INPUT event (shifted chars send 4 events).
+    let r = match resolve(c) {
         Some((vk, shift)) => {
             let scan = scan_of(vk);
             let ext = is_extended(vk);
@@ -177,13 +177,18 @@ fn press_char(c: char) -> Result<(), String> {
             }
         }
         None => send(&[unicode_ev(c, false), unicode_ev(c, true)]),
-    }
+    };
+    r?;
+    SENT.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 fn press_vk(vk: VIRTUAL_KEY) -> Result<(), String> {
     let scan = scan_of(vk);
     let ext = is_extended(vk);
-    send(&[key_ev(vk, scan, false, ext), key_ev(vk, scan, true, ext)])
+    send(&[key_ev(vk, scan, false, ext), key_ev(vk, scan, true, ext)])?;
+    SENT.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 fn neighbour(c: char) -> Option<char> {
@@ -250,12 +255,30 @@ fn normalise(text: &str, spaces_for_tab: u8) -> Vec<char> {
 }
 
 pub fn type_text(text: &str, st: &Style) -> Result<Report, String> {
+    let target = unsafe { GetForegroundWindow() };
+    type_text_into(text, st, target)
+}
+
+/// Type into `target`. Fails fast if it is not foreground.
+pub fn type_text_into(text: &str, st: &Style, target: HWND) -> Result<Report, String> {
+    if target.0.is_null() {
+        return Err("no target window to type into".into());
+    }
+    if unsafe { GetForegroundWindow() } != target {
+        return Err("target window is not foreground".into());
+    }
+    // Claim the typer atomically so two hotkey presses cannot interleave.
+    if ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("already typing".into());
+    }
     ABORT.store(false, Ordering::SeqCst);
-    ACTIVE.store(true, Ordering::SeqCst);
     SENT.store(0, Ordering::SeqCst);
     let started = Instant::now();
 
-    let result = type_inner(text, st);
+    let result = type_inner(text, st, target);
     ACTIVE.store(false, Ordering::SeqCst);
 
     let (aborted, chars, reason) = result?;
@@ -268,7 +291,7 @@ pub fn type_text(text: &str, st: &Style) -> Result<Report, String> {
     })
 }
 
-fn type_inner(text: &str, st: &Style) -> Result<(bool, usize, Option<String>), String> {
+fn type_inner(text: &str, st: &Style, target: HWND) -> Result<(bool, usize, Option<String>), String> {
     let cs = normalise(text, st.spaces_for_tab);
     if cs.is_empty() {
         return Ok((false, 0, None));
@@ -279,11 +302,8 @@ fn type_inner(text: &str, st: &Style) -> Result<(bool, usize, Option<String>), S
     } else {
         StdRng::seed_from_u64(st.seed)
     };
-
-    let target: HWND = unsafe { GetForegroundWindow() };
-    if target.0.is_null() {
-        return Err("no foreground window to type into".into());
-    }
+    // `target` was claimed/verified foreground by type_text_into; the focus
+    // guard below re-checks it periodically against this captured HWND.
 
     let base = (60_000.0 / (st.wpm.clamp(20.0, 140.0) * 5.0)).max(12.0);
     let sigma = 0.42_f64;
@@ -379,6 +399,7 @@ fn type_inner(text: &str, st: &Style) -> Result<(bool, usize, Option<String>), S
                         delay!(base * 0.9);
                     }
                     delay!(rng.gen_range(220..560));
+                    check_focus!();
                     for _ in 0..(late.len() + 1) {
                         press_vk(VK_BACK)?;
                     }
@@ -449,6 +470,10 @@ fn type_inner(text: &str, st: &Style) -> Result<(bool, usize, Option<String>), S
             press_vk(VK_DOWN)?;
             delay!(rng.gen_range(120..300));
         }
+        // UP clamps the caret to the shorter line; DOWN does not restore the
+        // column, so without this the next character lands at the wrong indent.
+        press_vk(VK_END)?;
+        delay!(rng.gen_range(90..220));
     }
 
     Ok((false, i, None))

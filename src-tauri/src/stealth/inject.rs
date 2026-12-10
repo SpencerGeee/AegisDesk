@@ -1,9 +1,10 @@
 //! Section-image mapping into a remote process, PEB unlink, header scrub.
 //!
 //! Caveat: `SEC_IMAGE` mapping does relocations and protections but not IAT
-//! binding or TLS callbacks. If `call_entry` faults on a CRT DLL, use
-//! `LoadLibraryW` + `peb_unlink` + `scrub_headers` instead and treat
-//! section-mapping as the optional path.
+//! binding or TLS callbacks, so `call_entry` (which now passes a proper
+//! `DLL_PROCESS_ATTACH` reason via a remote stub) can still fault on a CRT
+//! DLL. If it does, use `LoadLibraryW` + `peb_unlink` + `scrub_headers`
+//! instead and treat section-mapping as the optional path.
 //!
 //! Fixes vs. the original sketch:
 //! * the section is created unnamed (a filesystem path is not a valid object
@@ -91,40 +92,102 @@ pub fn entry_rva(dll: &Path) -> Result<u32, String> {
     image_entry(dll)
 }
 
-/// Call the mapped DLL's entry point in the target as a remote thread whose
-/// sole parameter is the mapped base. A thread entry receives one argument, so
-/// `DllMain`'s reason/reserved are not reliably set — see the module caveat:
-/// this can fault on CRT DLLs under a bare `SEC_IMAGE` map.
+/// `mov rdx,1 ; mov rcx,<base> ; mov rax,<entry> ; call rax ; ret`
+///
+/// A remote thread's entry receives one argument in `rcx`, so calling
+/// `DllMain` directly as the thread proc leaves its `reason` (`rdx`) as
+/// garbage. This stub sets `rdx = DLL_PROCESS_ATTACH` (1) and `rcx = base`
+/// (hinstDLL) before jumping to the real entry point.
+fn attach_stub(base: usize, entry: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(36);
+    v.extend_from_slice(&[0x48, 0xBA]); // mov rdx, imm64
+    v.extend_from_slice(&1u64.to_le_bytes()); // DLL_PROCESS_ATTACH
+    v.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64
+    v.extend_from_slice(&(base as u64).to_le_bytes());
+    v.extend_from_slice(&[0x4D, 0x31, 0xC0]); // xor r8, r8 (reserved = NULL)
+    v.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+    v.extend_from_slice(&(entry as u64).to_le_bytes());
+    v.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    v.push(0xC3); // ret
+    v
+}
+
+/// Call the mapped DLL's entry point in the target via a remote stub that
+/// passes a real `DLL_PROCESS_ATTACH` reason. See the module caveat: this can
+/// still fault on CRT DLLs under a bare `SEC_IMAGE` map (no IAT/TLS).
 pub fn call_entry(pid: u32, base: *mut c_void, ep_rva: u32) -> Result<(), String> {
+    use windows::Win32::System::Memory::{
+        VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_EXECUTE_READWRITE,
+    };
     use windows::Win32::System::Threading::{
-        CreateRemoteThread, WaitForSingleObject, INFINITE, LPTHREAD_START_ROUTINE,
+        CreateRemoteThread, WaitForSingleObject, LPTHREAD_START_ROUTINE,
     };
     if base.is_null() || ep_rva == 0 {
         return Err("no mapped base / entry-point RVA".into());
     }
     let proc = open_target(pid)?;
-    let start = (base as usize + ep_rva as usize) as *const c_void;
-    let start_routine: LPTHREAD_START_ROUTINE = Some(unsafe {
-        std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(start)
-    });
-    let h = unsafe {
-        CreateRemoteThread(
+    let stub = attach_stub(base as usize, base as usize + ep_rva as usize);
+
+    let mem = unsafe {
+        VirtualAllocEx(
             proc,
             None,
-            0,
-            start_routine,
-            Some(base),
-            0,
-            None,
+            stub.len(),
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
         )
+    };
+    if mem.is_null() {
+        let _ = unsafe { CloseHandle(proc) };
+        return Err("VirtualAllocEx for attach stub failed".into());
     }
-    .map_err(|e| e.to_string())?;
+
+    // Only free the stub when the remote thread definitely cannot run it
+    // again (finished, or never created). On timeout the thread may still be
+    // executing the stub, so the allocation is leaked instead of freed.
+    let mut ran_thread = false;
+    let mut finished = false;
+    let result = (|| -> Result<(), String> {
+        let mut wrote = 0usize;
+        unsafe {
+            WriteProcessMemory(
+                proc,
+                mem,
+                stub.as_ptr() as *const c_void,
+                stub.len(),
+                Some(&mut wrote),
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        if wrote != stub.len() {
+            return Err("short stub write".into());
+        }
+        let start: LPTHREAD_START_ROUTINE = Some(unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(
+                mem as *const c_void,
+            )
+        });
+        let h = unsafe { CreateRemoteThread(proc, None, 0, start, None, 0, None) }
+            .map_err(|e| e.to_string())?;
+        ran_thread = true;
+        let waited = unsafe { WaitForSingleObject(h, 10_000) };
+        let _ = unsafe { CloseHandle(h) };
+        if waited.0 != 0 {
+            // WAIT_OBJECT_0 == 0; anything else (timeout/failure) is an error.
+            return Err("DllMain did not return within 10 s".into());
+        }
+        finished = true;
+        Ok(())
+    })();
+
     unsafe {
-        WaitForSingleObject(h, INFINITE);
-        let _ = CloseHandle(h);
+        if finished || !ran_thread {
+            let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        }
         let _ = CloseHandle(proc);
     }
-    Ok(())
+    result
 }
 
 pub fn map_image(pid: u32, dll: &Path) -> Result<*mut c_void, String> {

@@ -3,7 +3,7 @@
 //! Ctrl+Shift+C = copy (paste, visible in the replay).
 //! Ctrl+Shift+V = type (SendInput, invisible).
 
-use super::{deslop, typer};
+use super::{deslop, focus, typer};
 
 fn style_from_config() -> typer::Style {
     let c = crate::config::typing();
@@ -35,11 +35,15 @@ pub async fn stealth_type(text: String, raw: Option<bool>) -> Result<typer::Repo
     }
     let cut: String = prepared.chars().take(c.max_chars).collect();
 
-    // If the HUD owns focus, hand it back before the first keystroke.
     tauri::async_runtime::spawn_blocking(move || {
-        super::focus::restore_previous();
-        std::thread::sleep(std::time::Duration::from_millis(140));
-        typer::type_text(&cut, &style_from_config())
+        // Never type into our own HUD: hand focus back to the editor first and
+        // fail loudly if we cannot, rather than typing into whatever has focus.
+        focus::restore_previous()?;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let target = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+        };
+        typer::type_text_into(&cut, &style_from_config(), target)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -52,14 +56,12 @@ pub fn stealth_type_abort() {
 
 #[tauri::command]
 pub fn stealth_type_status() -> serde_json::Value {
-    serde_json::json!({
-        "active": typer::is_active(),
-        "sent": typer::progress(),
-    })
+    serde_json::json!({ "active": typer::is_active(), "sent": typer::progress() })
 }
 
 /// Composite toggle: `enabled = false` also hides the HUD from legacy
-/// DXGI/BitBlt/OBS capture, not just the injected-hook path.
+/// DXGI/BitBlt/OBS capture, not just the injected-hook path. The publisher keeps
+/// running so the page always holds a current frame.
 #[tauri::command]
 pub fn stealth_set_composite(on: bool) {
     crate::win32::capture::set_live(on);
