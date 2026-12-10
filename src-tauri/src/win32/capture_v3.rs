@@ -233,6 +233,25 @@ pub fn publish_frame(bgra: &[u8], w: u32, h: u32) -> bool {
     true
 }
 
+/// Test/audit helper: paint a solid magenta block at the HUD origin in the
+/// active slot so `scripts/audit-lib.ps1` (Test-CanaryPixels) can prove the
+/// composite path end-to-end. No-op unless the page is already live.
+pub fn paint_canary(on: bool) {
+    if !on || !is_live() {
+        return;
+    }
+    // Delegate to publish_frame with an 8x8 magenta BGRA tile; geometry
+    // offsets the tile via Hud_DstRect in the hook.
+    let mut tile = vec![0u8; 8 * 8 * 4];
+    for px_ in tile.as_chunks_mut::<4>().0 {
+        px_[0] = 255; // B
+        px_[1] = 0;   // G
+        px_[2] = 255; // R
+        px_[3] = 255; // A
+    }
+    let _ = publish_frame(&tile, 8, 8);
+}
+
 /// Mirror the v2 lifecycle: clear a stale page left by a crashed run.
 /// Open-only — never creates a mapping in a workspace-only run.
 pub fn reset_previous() {

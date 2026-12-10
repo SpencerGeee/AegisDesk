@@ -97,17 +97,102 @@ function Get-RhMonState {
     } finally { [AuditNative]::CloseHandle($h) | Out-Null }
 }
 
+$script:CanaryApp = $null
+function Set-Canary([bool]$On) {
+    # Drives the app's --canary dev hook (main.rs): paints an 8x8 magenta
+    # block into the v3 slot when the app has a live session. Locates the
+    # running RuntimeHost.exe first; falls back to the release binary path.
+    $app = $script:CanaryApp
+    if (-not $app) {
+        $proc = Get-Process RuntimeHost -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($proc) {
+            try { $app = $proc.Path } catch { }
+        }
+        if (-not $app) { $app = Join-Path $PSScriptRoot '..\src-tauri\target\release\RuntimeHost.exe' }
+        $script:CanaryApp = $app
+    }
+    if (-not (Test-Path $app)) { Write-Warning "Set-Canary: RuntimeHost.exe not found ($app)"; return $false }
+    & $app --canary $(if ($On) { '1' } else { '0' }) 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Test-CanaryPixels([string]$Path) {
+    if (-not (Test-Path $Path)) { return $false }
+    Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+    try {
+        $bmp = [System.Drawing.Bitmap]::FromFile($Path)
+        try {
+            for ($y = 0; $y -lt $bmp.Height; $y += 2) {
+                for ($x = 0; $x -lt $bmp.Width; $x += 2) {
+                    $c = $bmp.GetPixel($x, $y)
+                    if ($c.R -gt 240 -and $c.G -lt 20 -and $c.B -gt 240) { return $true }
+                }
+            }
+            return $false
+        } finally { $bmp.Dispose() }
+    } catch { return $false }
+}
+
 function Test-Composite {
     param([Parameter(Mandatory)][ValidateSet('BitBlt','DxgiDup','Wgc','PrintWindow')][string]$Mode,
           [IntPtr]$Hwnd = [IntPtr]::Zero)
-    # Honest scope: compositing happens inside the hooked target process.
-    # From this audit process we can only (a) plant the magenta canary in the
-    # v3 HUD slot if the app is running, and (b) capture the given window via
-    # PrintWindow/BitBlt and look for it. DxgiDup/Wgc cannot be driven
-    # externally, so they report failure rather than guessing.
-    if ($Mode -in @('DxgiDup','Wgc')) {
-        Write-Warning "Test-Composite -Mode $Mode needs a hooked target process; cannot drive it from the audit process"
+    # Real WGC harness: OBS "Windows 10 (1903)" capture is a genuine
+    # Windows.Graphics.Capture session. Fails closed (never a stub pass)
+    # when OBS or ffmpeg is missing. BitBlt/PrintWindow capture a real
+    # window from this process via PrintWindow. DxgiDup cannot be driven
+    # externally without a DXGI duplication session of our own, so it
+    # still reports failure honestly.
+    if ($Mode -eq 'DxgiDup') {
+        Write-Warning "Test-Composite -Mode DxgiDup needs a hooked target process doing its own duplication; cannot drive it from the audit process"
         return $false
+    }
+    if ($Mode -eq 'Wgc') {
+        $obs = @(
+            'C:\Program Files\obs-studio\bin\64bit\obs64.exe',
+            (Join-Path $env:ProgramFiles 'obs-studio\bin\64bit\obs64.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'obs-studio\bin\64bit\obs64.exe')
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $obs) { Write-Warning 'Test-Composite Wgc: OBS not found - WGC unproven (FAIL, not pass)'; return $false }
+        if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { Write-Warning 'Test-Composite Wgc: ffmpeg not on PATH - cannot extract frame (FAIL, not pass)'; return $false }
+        $dir = Join-Path $env:TEMP ("audit-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $png = Join-Path $dir 'shot.png'
+        $p = $null
+        try {
+            $p = Start-Process $obs -ArgumentList @('--collection','audit','--scene','wgc','--startrecording','--minimize-to-tray') -PassThru -WorkingDirectory (Split-Path $obs)
+            Start-Sleep -Seconds 4
+            if ($p.HasExited) { Write-Warning 'Test-Composite Wgc: OBS exited immediately (check profile/scene)'; return $false }
+            Set-Canary $true | Out-Null
+            Start-Sleep -Seconds 3
+            Set-Canary $false | Out-Null
+            Start-Sleep -Milliseconds 800
+            $mkv = Get-ChildItem "$env:USERPROFILE\Videos" -Filter '*.mkv' -ErrorAction SilentlyContinue |
+                   Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $mkv) { Write-Warning 'Test-Composite Wgc: no recording found under Videos'; return $false }
+            & ffmpeg -y -sseof -1 -i $mkv.FullName -frames:v 1 $png 2>$null | Out-Null
+            return (Test-CanaryPixels $png)
+        } finally {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($Mode -eq 'BitBlt') {
+        # Real screen BitBlt of the primary display while the canary is up.
+        $dir = Join-Path $env:TEMP ("audit-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $png = Join-Path $dir 'shot.png'
+        try {
+            Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+            if (-not (Set-Canary $true)) { return $false }
+            try {
+                Start-Sleep -Milliseconds 300
+                $bmp = New-Object System.Drawing.Bitmap 1920,1080
+                $g = [System.Drawing.Graphics]::FromImage($bmp)
+                try { $g.CopyFromScreen(0,0,0,0,$bmp.Size); $bmp.Save($png) }
+                finally { $g.Dispose(); $bmp.Dispose() }
+                return (Test-CanaryPixels $png)
+            } finally { Set-Canary $false | Out-Null }
+        } finally { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($Hwnd -eq [IntPtr]::Zero) { return $false }
     Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue

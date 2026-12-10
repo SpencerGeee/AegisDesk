@@ -4,8 +4,10 @@
 //! cannot snapshot the HUD itself.  WebView2's `CapturePreview` renders the web content directly in
 //! the renderer, independent of DWM/display affinity, and preserves the transparent background.
 //! This worker asks the UI thread for one PNG at a time, decodes it, converts RGBA to BGRA and calls
-//! [`capture::publish_frame`].  A 7-8 Hz cadence is enough for a recording to track streaming text
-//! without spending a core on PNG encoding.
+//! [`capture::publish_frame`].  The cadence is 25 fps when the HUD is live (`INTERVAL`
+//! below) — the old 7-8 Hz was a slideshow in recordings. CapturePreview is async
+//! (one in flight), and frames wider than `MAX_PUBLISH_W` are box-downscaled
+//! before publish so a 2560px HUD does not cost a full PNG round-trip at 25 fps.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -19,8 +21,12 @@ use win62::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_S
 
 use crate::win32::capture;
 
-/// One frame every 140 ms when idle-fast, and never more than one capture in flight.
-const INTERVAL: Duration = Duration::from_millis(140);
+/// 25 fps while live (one CapturePreview in flight at a time, so the
+/// effective rate is min(25, WebView2's completion rate)).
+const INTERVAL: Duration = Duration::from_millis(40);
+/// Publish width cap. CapturePreview PNG-encodes at full WebView2 size;
+/// publishing 2560-wide frames costs more than the composite saves.
+const MAX_PUBLISH_W: u32 = 1920;
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -170,10 +176,35 @@ fn publish_png(png: &[u8]) -> anyhow::Result<()> {
     // not v3. publish_frame dual-publishes only when the frame fits v3.
     let pixels: &mut [u8] = &mut rgba;
     swap_rb(pixels);
-    if !capture::publish_frame(pixels, w, h) {
+    let (pixels, w, h) = shrink_to_width(pixels, w, h);
+    if !capture::publish_frame(&pixels, w, h) {
         anyhow::bail!("could not publish HUD frame");
     }
     Ok(())
+}
+
+/// Box-downscale to `MAX_PUBLISH_W` (nearest-sample over the source; cheap and
+/// adequate for HUD text at recording scale). Returns the (possibly copied)
+/// buffer and its dimensions.
+fn shrink_to_width(px: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    if w <= MAX_PUBLISH_W {
+        return (px.to_vec(), w, h);
+    }
+    let nw = MAX_PUBLISH_W;
+    let nh = ((h as u64 * nw as u64) / w as u64).max(1) as u32;
+    let xr = w as f32 / nw as f32;
+    let yr = h as f32 / nh as f32;
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        let sy = (y as f32 * yr) as u32;
+        for x in 0..nw {
+            let sx = (x as f32 * xr) as u32;
+            let si = ((sy * w + sx) * 4) as usize;
+            let di = ((y * nw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&px[si..si + 4]);
+        }
+    }
+    (out, nw, nh)
 }
 
 fn swap_rb(pixels: &mut [u8]) {
@@ -191,5 +222,20 @@ mod tests {
         let mut px = [1u8, 2, 3, 4, 5, 6, 7, 8];
         swap_rb(&mut px);
         assert_eq!(px, [3, 2, 1, 4, 7, 6, 5, 8]);
+    }
+
+    #[test]
+    fn shrink_below_cap_is_identity_and_above_cap_downscales() {
+        let small = vec![9u8; 100 * 50 * 4];
+        let (px, w, h) = shrink_to_width(&small, 100, 50);
+        assert_eq!((w, h), (100, 50));
+        assert_eq!(px.len(), small.len());
+
+        let big = vec![7u8; 2560 * 1440 * 4];
+        let (px, w, h) = shrink_to_width(&big, 2560, 1440);
+        assert_eq!(w, MAX_PUBLISH_W);
+        assert_eq!(h, 1080);
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        assert!(px.iter().all(|&b| b == 7));
     }
 }

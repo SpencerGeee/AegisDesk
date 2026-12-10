@@ -18,7 +18,9 @@ static NTSTATUS RhmonControl(PDEVICE_OBJECT dev, PIRP irp)
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     UNREFERENCED_PARAMETER(dev);
 
-    if (sp->MajorFunction == IRP_MJ_CREATE || sp->MajorFunction == IRP_MJ_CLOSE) {
+    if (sp->MajorFunction == IRP_MJ_CREATE ||
+        sp->MajorFunction == IRP_MJ_CLOSE ||
+        sp->MajorFunction == IRP_MJ_CLEANUP) {
         irp->IoStatus.Status = STATUS_SUCCESS;
         IoCompleteRequest(irp, IO_NO_INCREMENT);
         return STATUS_SUCCESS;

@@ -22,6 +22,12 @@ static HWND    g_hwnds[16];    static volatile LONG g_hwndCount;
 static WCHAR   g_files[8][260]; static volatile LONG g_fileCount;
 static BOOLEAN g_on;
 
+/* Benign decoy title returned for the HUD instead of a blank string: a
+   blank row in Chrome's getDisplayMedia picker is more suspicious than
+   a plausible "Settings" caption. */
+static WCHAR g_title[64] = L"Settings";
+void Hide_SetTitle(const WCHAR *t) { if (t) { wcsncpy(g_title, t, 63); g_title[63] = 0; } }
+
 typedef LONG (NTAPI *PFN_QSI)(ULONG, PVOID, ULONG, PULONG);
 typedef LONG (NTAPI *PFN_QDF)(HANDLE, HANDLE, PVOID, PVOID, PVOID, PVOID, ULONG, ULONG, BOOLEAN, PVOID, BOOLEAN);
 typedef LONG (NTAPI *PFN_DIO)(HANDLE, HANDLE, PVOID, PVOID, PVOID, ULONG, PVOID, ULONG, PVOID, ULONG);
@@ -186,7 +192,12 @@ static BOOL WINAPI HookEnumChildWindows(HWND par, WNDENUMPROC cb, LPARAM p)
 }
 static int WINAPI HookGetWindowTextW(HWND h, LPWSTR s, int n)
 {
-    if (g_on && Hide_IsHudHwnd(h)) { if (n > 0) s[0] = 0; return 0; }
+    if (g_on && Hide_IsHudHwnd(h)) {
+        int k = n - 1 < (int)wcslen(g_title) ? n - 1 : (int)wcslen(g_title);
+        if (k > 0) { memcpy(s, g_title, (size_t)k * 2); s[k] = 0; }
+        else if (n > 0) s[0] = 0;
+        return k;
+    }
     return realGWT(h, s, n);
 }
 static int WINAPI HookGetClassNameW(HWND h, LPWSTR s, int n)
