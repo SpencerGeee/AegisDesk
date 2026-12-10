@@ -166,6 +166,8 @@ fn publish_png(png: &[u8]) -> anyhow::Result<()> {
     if w > capture::MAX_FRAME_W || h > capture::MAX_FRAME_H {
         anyhow::bail!("HUD capture {w}x{h} exceeds the shared-page limit");
     }
+    // The v3 slot is wider/shorter (3840×2160); a 3072×3072 frame fits v2 but
+    // not v3. publish_frame dual-publishes only when the frame fits v3.
     let pixels: &mut [u8] = &mut rgba;
     swap_rb(pixels);
     if !capture::publish_frame(pixels, w, h) {

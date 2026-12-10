@@ -3,13 +3,14 @@
 #include "MinHook.h"
 
 /* Fixes vs. the sketch:
-   - NtQueryDirectoryFile gets its real signature, and HookQDF filters the
-     caller's buffer (the sketch read the buffer from IoStatusBlock.Information,
-     which is a byte count, not a pointer).
+   - NtQueryDirectoryFile gets its real signature (FileInformation buffer +
+     length are parameters, not read off IoStatusBlock.Information, which is
+     a byte count), and the buffer length is clamped to the caller's buffer.
    - SYSTEM_PROCESS_INFORMATION UniqueProcessId is read at its real x64
      offset (80); handle-info PID offsets are 0 (class 16) and 8 (class 64).
    - Module entries use a locally-defined layout instead of winternl structs.
-   - MinHook creation is skipped when GetProcAddress returns NULL. */
+   - MinHook creation is skipped when GetProcAddress returns NULL.
+   - Length guards on every buffer walk (HookQSI/HookDIO). */
 
 #ifndef STATUS_BUFFER_OVERFLOW
 #define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005L)
@@ -56,8 +57,11 @@ static LONG NTAPI HookQSI(ULONG cls, PVOID buf, ULONG len, PULONG ret)
     if (cls == 5 || cls == 57) {
         PUCHAR base = buf; ULONG off = 0, live = 0;
         for (;;) {
-            PROC_ENTRY_HDR *p = (PROC_ENTRY_HDR *)(base + off);
-            ULONG next = p->Next;
+            PROC_ENTRY_HDR *p;
+            ULONG next;
+            if (off + 84 > *ret) break; /* entry header + UniqueProcessId must fit */
+            p = (PROC_ENTRY_HDR *)(base + off);
+            next = p->Next;
             if (PidHidden(p->Pid)) {
                 if (next) { memmove(p, base + off + next, *ret - off - next); *ret -= next; continue; }
                 *ret = off; break;
@@ -150,6 +154,7 @@ static LONG NTAPI HookDIO(HANDLE f, HANDLE e, PVOID apc, PVOID iosb, PVOID actx,
     if (code != 0x00120003 && code != 0x0012000B) return st;
     rs = *(ULONG *)b; cnt = *(ULONG *)(b + 0x10);
     if (rs < 0x18 || rs > 0x200) return st;
+    if ((ULONGLONG)0x18 + (ULONGLONG)cnt * rs > sb->Information) return st; /* rows must fit */
 
     for (ULONG i = 0; i < cnt; i++) {
         PUCHAR row = b + 0x18 + (SIZE_T)i * rs;
@@ -247,7 +252,7 @@ void Hide_SetHwnds(const HWND *h, LONG n)
 {
     LONG k = n < 16 ? n : 16;
     for (LONG i = 0; i < k; i++) g_hwnds[i] = h[i];
-    g_hwndCount = k;
+    InterlockedExchange(&g_hwndCount, k);
 }
 void Hide_AddPid(ULONG p) { if (g_pidCount < MAXT) g_pids[InterlockedIncrement(&g_pidCount) - 1] = p; }
 void Hide_AddFile(const WCHAR *n) { if (g_fileCount < 8) { wcsncpy(g_files[g_fileCount], n, 259); g_fileCount++; } }

@@ -1,10 +1,10 @@
 #include "RhMon.h"
 
-/* The sketch read in->CompleteName from a PRE_ENUMERATE struct that does not
-   exist in the 26100 WDK. REG_ENUMERATE_KEY_INFORMATION carries the key
-   Object instead; resolve its full path with ObQueryNameString and match
-   the Services key that way. Stack-buffered: enumeration callbacks are
-   frequent system-wide, so no pool allocation on this path. */
+/* REG_ENUMERATE_KEY_INFORMATION has no CompleteName field in the 26100 WDK;
+   it carries the key Object. Resolve it with CmCallbackGetKeyObjectIDEx
+   (the documented way to get a key object's path from a registry callback)
+   and release the ID string afterwards. Falls back to ObQueryNameString if
+   the ID lookup fails. */
 
 static LARGE_INTEGER g_Cookie;
 static BOOLEAN g_Registered;
@@ -16,14 +16,22 @@ static NTSTATUS RhmonRegCallback(PVOID ctx, PVOID cls, PVOID arg)
     {
         PREG_ENUMERATE_KEY_INFORMATION in = (PREG_ENUMERATE_KEY_INFORMATION)arg;
         UNICODE_STRING services = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services");
-        UCHAR buf[512];
-        POBJECT_NAME_INFORMATION name = (POBJECT_NAME_INFORMATION)buf;
-        ULONG len = 0;
+        PCUNICODE_STRING id = NULL;
         if (RhmonServiceIndex == MAXULONG || in->Index < RhmonServiceIndex) return STATUS_SUCCESS;
         if (!in->Object) return STATUS_SUCCESS;
-        if (!NT_SUCCESS(ObQueryNameString(in->Object, name, sizeof(buf), &len))) return STATUS_SUCCESS;
-        if (RtlEqualUnicodeString(&name->Name, &services, TRUE))
-            in->Index++;
+        if (NT_SUCCESS(CmCallbackGetKeyObjectIDEx(&g_Cookie, in->Object, NULL, &id, 0)) && id) {
+            if (RtlEqualUnicodeString(id, &services, TRUE)) in->Index++;
+            CmCallbackReleaseKeyObjectIDEx(id);
+            return STATUS_SUCCESS;
+        }
+        {
+            UCHAR buf[512];
+            POBJECT_NAME_INFORMATION name = (POBJECT_NAME_INFORMATION)buf;
+            ULONG len = 0;
+            if (NT_SUCCESS(ObQueryNameString(in->Object, name, sizeof(buf), &len)) &&
+                RtlEqualUnicodeString(&name->Name, &services, TRUE))
+                in->Index++;
+        }
     }
     return STATUS_SUCCESS;
 }

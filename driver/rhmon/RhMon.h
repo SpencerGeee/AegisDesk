@@ -8,6 +8,10 @@
 
 /* Exported by ntoskrnl but not declared in the 26100 headers. */
 extern LIST_ENTRY PsLoadedModuleList;
+#if !defined(_RTL_PC_TO_FILE_HEADER_DECLARED)
+#define _RTL_PC_TO_FILE_HEADER_DECLARED
+NTSYSAPI PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage);
+#endif
 
 /* Process access masks are defined in um\winnt.h, not the km headers. */
 #ifndef PROCESS_VM_OPERATION

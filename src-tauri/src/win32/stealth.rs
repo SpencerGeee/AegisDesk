@@ -73,6 +73,12 @@ fn targets() -> Vec<isize> {
     registry().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Read-only snapshot of the tracked top-level HWNDs (for the v3 capture
+/// page's `hwnds[]`, which the C hook uses to spoof EnumWindows etc.).
+pub fn tracked_hwnds() -> Vec<isize> {
+    targets()
+}
+
 fn notify(ok: bool) {
     let cb = recover_slot().lock().ok().and_then(|g| g.clone());
     if let Some(cb) = cb {

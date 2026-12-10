@@ -156,25 +156,35 @@ the checklist below passes on an HVCI-off and an HVCI-on machine.
   `RH_WDK_ROOT` works where no Kits install exists). **Unload/reload stress
   is unverified — DKOM unlink + filter detach under load is the classic
   BSOD risk; test on a throwaway VM first.**
-- **`capture-hook/` (C reference hook)** — a C/MinHook rewrite of the Rust
-  hook (`docs/HOOK.md`), built by `scripts/build-hook-c.ps1` into
-  `capture-hook/build/rh_capture.dll`. It speaks the spec's v3 shared page
-  (`Local\AegisDesk.Capture.v3`), **not** the app's published v2 page
-  (`Local\<ns>.cap.v2`) — so it is inert until the app publishes v3, and it
-  is deliberately **not** staged into `src-tauri/binaries` (that would break
-  the working Rust hook silently). The app's live hook remains
-  `src-tauri/capture-hook/` (Rust); `scripts/build-hook.ps1` is unchanged.
-- **`src/stealth/`** — `deslop` (LLM preamble/fence cleanup), `typer`
-  (SendInput human-paced typing), `inject` (section-map + PEB unlink +
-  header scrub helpers). Public API, unit-tested; not yet wired into a
-  command. The app's injection path remains `win32::inject` + manual map.
+- **`capture-hook/` (C hook, shipped)** — a C/MinHook rewrite of the Rust
+  hook (`docs/HOOK.md`), built by `scripts/build-hook-c.ps1` (also the
+  target of `scripts/build-hook.ps1`) and **staged** into
+  `src-tauri/binaries/rh_capture.dll`. It speaks the v3 page
+  (`Local\AegisDesk.Capture.v3`, magic `0x41475544`, version 3, 3840×2160
+  slots). `src/capture_v3.rs` creates that page and the v2 lifecycle
+  (`capture::{publish,set_live,set_alpha,publish_frame,teardown,
+  reset_previous}`) mirrors geometry/enable/frames/HWNDs to it, so both
+  protocols stay live during the transition; the Rust hook crate
+  (`src-tauri/capture-hook/`, v2) remains in tree as the fallback and
+  `scripts/build-hook.ps1 -Rust` stages it. WGC visibility still depends on
+  the HUD's `WDA_EXCLUDEFROMCAPTURE` (set by `win32/stealth.rs`); the C
+  hook's affinity spoof (`GetWindowDisplayAffinity → WDA_NONE` for HUD
+  HWNDs) only affects what *other* processes observe.
+- **`src/stealth/`** — `deslop` (LLM preamble/fence cleanup), `similarity`
+  (deslop + identifier jitter, `prepare(src, salt)`), `typer`
+  (SendInput human-paced typing with autopair/autoindent/review options),
+  `inject` (section-map + PEB unlink + header scrub helpers). Public API,
+  unit-tested; not yet wired into a command. The app's injection path
+  remains `win32::inject` + manual map.
 - **`src-tauri/rh.toml`** now also carries `[identity]` / `[hide]` /
   `[typing]` / `[composite]` tables; the top-level keys `config.rs` reads
   are unchanged.
 - **`scripts/stealth-audit.ps1`** gained `State` (IOCTL state incl.
   `Calibrated`), `Dirs`, `Services`, `Affinity`, `EnumWindows`, `Rwx`, `Mz`
-  groups, backed by `scripts/audit-lib.ps1`. `Test-Composite -Mode DxgiDup|Wgc`
-  honestly reports it cannot be driven from the audit process.
+  groups, backed by `scripts/audit-lib.ps1`. `Test-Composite` can drive
+  BitBlt/PrintWindow captures of a given HWND; `-Mode DxgiDup|Wgc` honestly
+  reports it cannot be driven from the audit process (it needs a hooked
+  target process doing its own capture).
 - **`scripts/cleanup-artifacts.ps1`** removes Prefetch/AegisDesk artefacts
   (best-effort).
 - `scripts/driver-install.ps1` / `driver-uninstall.ps1` already matched the
@@ -184,14 +194,19 @@ Spec bugs fixed during implementation (each is documented at the top of its
 file): DKOM relink stored entry values instead of neighbours; `g_Files`
 copied into a NULL buffer; JS-style comments in C; filter devices created
 but never attached (`IoAttachDeviceToDeviceStack`); `PsLoadedModuleList`
-needs `&`; `ntifs.h` (not `ntddk.h`) for the process/thread APIs;
-`REG_ENUMERATE_KEY_INFORMATION` has no `CompleteName` (path resolved via
-`ObQueryNameString`); C hook read `IoStatusBlock.Information` as a buffer
-pointer and used a wrong `NtQueryDirectoryFile` signature; `DuplicateOutput`
-is vtable slot 22, not 9; HUD blend added full source instead of
-alpha-weighting; Rust `inject` zeroed remote memory from our own address
-space and used an undersized `PROCESS_BASIC_INFORMATION`; C hook headers
-shadowed SDK `<dxgi.h>`/`<d3d11.h>` includes.
+needs `&` and `RtlPcToFileHeader` anchoring; `ntifs.h` (not `ntddk.h`) for
+the process/thread APIs; `REG_ENUMERATE_KEY_INFORMATION` has no
+`CompleteName` (resolved via `CmCallbackGetKeyObjectIDEx`,
+`ObQueryNameString` fallback); C hook read `IoStatusBlock.Information` as a
+buffer pointer and used a wrong `NtQueryDirectoryFile` signature;
+`DuplicateOutput` is vtable slot 22, not 9; HUD blend added full source
+instead of alpha-weighting; Rust `inject` zeroed remote memory from our
+own address space and used an undersized `PROCESS_BASIC_INFORMATION`; C
+hook headers shadowed SDK `<dxgi.h>`/`<d3d11.h>` includes. The follow-up
+review paste reintroduced several of these (unweighted blend,
+`Information`-as-pointer, `vt[VT_*]` indices after reassigning `vt`,
+`IoGetDeviceObjectPointer == NULL`, table-less QDF offsets) — all rejected;
+the in-tree fixes above stand.
 
 ### Remaining checklist (needs signing, reboots, real clients)
 

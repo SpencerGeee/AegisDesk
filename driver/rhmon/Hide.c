@@ -214,8 +214,15 @@ VOID RhmonScrubUnloaded(VOID)
 {
     static const UCHAR sig[] = { 0x4C,0x8B,0x25,0,0,0,0,0x4D,0x85,0xE4,0x0F,0x84 };
     static const UCHAR mask[] = { 0xFF,0xFF,0xFF,0,0,0,0,0xFF,0xFF,0xFF,0xFF,0xFF };
-    PUCHAR base = (PUCHAR)&PsLoadedModuleList;
+    PVOID module = NULL;
+    PUCHAR base;
     ULONG limit = 0x200000;
+
+    /* Anchor on the module image that contains PsLoadedModuleList, not on
+       the list head itself (the head is data, not the code/data we scan). */
+    RtlPcToFileHeader((PVOID)&PsLoadedModuleList, &module);
+    if (!module) return;
+    base = (PUCHAR)module;
     UNICODE_STRING mine = RTL_CONSTANT_STRING(L"rhmon.sys");
 
     __try {

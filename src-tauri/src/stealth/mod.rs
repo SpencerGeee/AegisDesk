@@ -5,4 +5,5 @@
 //! public API for the modes that need them (see docs/STEALTH.md).
 pub mod deslop;
 pub mod inject;
+pub mod similarity;
 pub mod typer;

@@ -23,12 +23,15 @@ objects       = ["\\BaseNamedObjects\\AegisDesk.Capture.v3"]
 registry      = ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\RhMon"]
 
 [typing]
-wpm           = 62
-typo_rate     = 0.022
-burst_max     = 3
-pause_punct   = true
-skip_autopair = true
-skip_autoidnt = true
+wpm            = 58
+typo_rate      = 0.024
+pause_punct    = true
+autopair       = true
+autoindent     = true
+review_pass    = true
+identifier_jitter = true
+skip_autopair  = true
+skip_autoidnt  = true
 
 [composite]
 hud_fps       = 25

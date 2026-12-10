@@ -1,12 +1,15 @@
 #requires -Version 5.1
-# Builds the C reference capture-hook (capture-hook/*.c) into
-# capture-hook\build\rh_capture.dll. This does NOT replace the Rust hook
-# staged by scripts\build-hook.ps1 (different shared-memory protocol:
-# this DLL expects Local\AegisDesk.Capture.v3; the app publishes v2).
+# Builds the C capture-hook (capture-hook/*.c) into capture-hook\build\rh_capture.dll
+# AND stages it as the shipped DLL (src-tauri\binaries\rh_capture.dll).
+# The app dual-publishes to the v3 page (Local\AegisDesk.Capture.v3) alongside
+# v2, so the C hook composites from the same frames. The Rust hook crate
+# (src-tauri\capture-hook) remains in tree as the v2 fallback reference.
+param([switch]$NoStage, [switch]$Debug)
 $ErrorActionPreference = 'Stop'
 
 $src = Join-Path $PSScriptRoot '..\capture-hook'
 $out = Join-Path $src 'build'
+$stageDir = Join-Path $PSScriptRoot '..\src-tauri\binaries'
 $minhook = Join-Path $PSScriptRoot '..\src-tauri\capture-hook\vendor\minhook'
 if (-not (Test-Path "$minhook\include\MinHook.h")) { throw "vendored MinHook not found at $minhook (run scripts/fetch-minhook.ps1)" }
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -49,7 +52,8 @@ $env:LIB = @(
 $sources = @(
     "$src\hook.c", "$src\hide.c", "$src\hud.c", "$src\d3dcomp.c", "$src\gdi.c", "$src\dxgi.c"
 )
-$clArgs = @('/nologo', '/c', '/W3', '/WX', '/O2', '/MD', '/D_CRT_SECURE_NO_WARNINGS') + $sources + @("/Fo$out\\", "/I$minhook\include")
+$optFlags = if ($Debug) { @('/Od', '/Zi') } else { @('/O2') }
+$clArgs = @('/nologo', '/c', '/W3', '/WX', '/MD', '/D_CRT_SECURE_NO_WARNINGS') + $optFlags + $sources + @("/Fo$out\\", "/I$minhook\include")
 & "$msvc\cl.exe" @clArgs
 if ($LASTEXITCODE) { throw 'compile failed' }
 
@@ -58,12 +62,14 @@ if ($LASTEXITCODE) { throw 'compile failed' }
 $mhObjs = @()
 foreach ($f in @('buffer.c', 'hook.c', 'trampoline.c')) {
     $o = "$out\mh_$([IO.Path]::GetFileNameWithoutExtension($f)).obj"
-    & "$msvc\cl.exe" /nologo /c /W3 /WX /O2 /MD /D_CRT_SECURE_NO_WARNINGS "/I$minhook\include" "/Fo$o" "$minhook\src\$f"
+    $mhArgs = @('/nologo', '/c', '/W3', '/WX', '/MD', '/D_CRT_SECURE_NO_WARNINGS') + $optFlags + @("/I$minhook\include", "/Fo$o", "$minhook\src\$f")
+    & "$msvc\cl.exe" @mhArgs
     if ($LASTEXITCODE) { throw "compile failed: $f" }
     $mhObjs += $o
 }
 $o = "$out\mh_hde64.obj"
-& "$msvc\cl.exe" /nologo /c /W3 /WX /O2 /MD /D_CRT_SECURE_NO_WARNINGS "/I$minhook\include" "/Fo$o" "$minhook\src\hde\hde64.c"
+$mhArgs = @('/nologo', '/c', '/W3', '/WX', '/MD', '/D_CRT_SECURE_NO_WARNINGS') + $optFlags + @("/I$minhook\include", "/Fo$o", "$minhook\src\hde\hde64.c")
+& "$msvc\cl.exe" @mhArgs
 if ($LASTEXITCODE) { throw 'compile failed: hde64.c' }
 $mhObjs += $o
 
@@ -76,4 +82,10 @@ if ($LASTEXITCODE) { throw 'link failed' }
 # dumpbin-free sanity: confirm x64 PE machine type via first bytes is
 # unreliable; `link` was invoked with /MACHINE:X64, so this is a build of
 # the right architecture by construction.
-Write-Host "built $out\rh_capture.dll (C reference hook; not staged into src-tauri\binaries)"
+if (-not $NoStage) {
+    New-Item -ItemType Directory -Force $stageDir | Out-Null
+    Copy-Item "$out\rh_capture.dll" "$stageDir\rh_capture.dll" -Force
+    Write-Host "staged $stageDir\rh_capture.dll (C hook is now the shipped DLL; Rust hook kept as v2 reference)"
+} else {
+    Write-Host "built $out\rh_capture.dll (staging skipped)"
+}

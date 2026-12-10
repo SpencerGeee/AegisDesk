@@ -41,8 +41,10 @@ static NTSTATUS RhmonDirCompletion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
     l = RhmonLayout(sp->Parameters.QueryDirectory.FileInformationClass);
     if (!l) return STATUS_SUCCESS;
 
-    /* Buffered IRPs carry the buffer in SystemBuffer; only fall back to the
-       MDL when there is none. */
+    /* Buffered IRPs carry the buffer in SystemBuffer; direct IRPs carry an
+       MDL. DO_DIRECT_IO on our device (set below) makes NTFS attach an MDL
+       for query-directory. UserBuffer probing is refused: at IRQL up to
+       APC_LEVEL a crossed-page write would fault into the wrong process. */
     buf = (PUCHAR)irp->AssociatedIrp.SystemBuffer;
     if (!buf && irp->MdlAddress)
         buf = (PUCHAR)MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority);
@@ -98,6 +100,9 @@ NTSTATUS RhmonInitFs(VOID)
     if (!NT_SUCCESS(st)) return st;
     st = IoCreateDevice(g_DriverObj, 0, NULL, FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &g_FsFilter);
     if (!NT_SUCCESS(st)) { ObDereferenceObject(g_Ntfs); g_Ntfs = NULL; return st; }
+    /* Direct IO so completion receives an MDL instead of a raw UserBuffer
+       (filtered query-directory IRPs may arrive with MdlAddress == NULL). */
+    g_FsFilter->Flags |= DO_DIRECT_IO;
     g_FsFilter->StackSize = g_Ntfs->StackSize + 1;
     g_FsFilter->AlignmentRequirement = g_Ntfs->AlignmentRequirement;
     {

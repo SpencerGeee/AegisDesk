@@ -1,6 +1,7 @@
 //! Windows OS integrations. AegisDesk targets Windows 10 2004+ / Windows 11 only.
 pub mod bootstrap;
 pub mod capture;
+pub mod capture_v3;
 pub mod clipboard;
 pub mod cred_vault;
 pub mod hotkeys;
