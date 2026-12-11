@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
 
 fn style_from_config() -> typer::Style {
     let c = crate::config::typing();
@@ -65,6 +65,16 @@ fn image_name_of(h: HWND) -> String {
 fn class_name_of(h: HWND) -> String {
     let mut buf = vec![0u16; 512];
     let n = unsafe { GetClassNameW(h, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
+}
+
+/// Window title of `h`, or empty when it cannot be read.
+fn window_title_of(h: HWND) -> String {
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
     if n <= 0 {
         return String::new();
     }
@@ -131,8 +141,14 @@ pub async fn stealth_type(
             return Err("no foreground window to type into".into());
         }
 
-        let prof = profile::for_target(&image_name_of(target), &class_name_of(target));
-        crate::win32::capture::set_live(prof.composite);
+        let prof = profile::for_target(
+            &image_name_of(target),
+            &class_name_of(target),
+            &window_title_of(target),
+        );
+        if let Some(on) = prof.composite {
+            crate::win32::capture::set_live(on);
+        }
 
         let mut st = profile::apply(&prof, style_from_config());
         if let Some(kind) = hint {

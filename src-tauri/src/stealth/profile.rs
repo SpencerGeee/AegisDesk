@@ -1,9 +1,10 @@
 //! Per-target typing profile. Assessment editors auto-close brackets and
 //! re-indent; rich editors do not; prose fields want neither.
 //!
-//! Kills the "edit TOML mid-test" problem: the profile is matched on the
-//! foreground process image name and window class at type time, so the
-//! `[typing]` table only carries cadence/style defaults.
+//! Matched on the foreground window's process image name, window class *and
+//! title*. The title matters: `GetClassNameW` on the top-level window returns
+//! `Chrome_WidgetWin_1` for every browser tab, so a class-only match can never
+//! tell Codility from Google Docs.
 
 use super::typer::{EditorKind, Style};
 
@@ -13,8 +14,9 @@ pub struct Profile {
     pub review: bool,
     pub caret_to_end: bool,
     pub editor: EditorKind,
-    /// Composite the HUD into legacy captures for this target.
-    pub composite: bool,
+    /// `Some` = force composite for this target. `None` = leave the user's
+    /// current toggle alone.
+    pub composite: Option<bool>,
 }
 
 impl Default for Profile {
@@ -25,36 +27,82 @@ impl Default for Profile {
             review: true,
             caret_to_end: true,
             editor: EditorKind::Plain,
-            composite: false,
+            composite: None,
         }
     }
 }
 
-/// Matched on lowercased process image name, then window class.
-pub fn for_target(image: &str, class: &str) -> Profile {
+fn code_profile() -> Profile {
+    Profile {
+        autopair: true,
+        autoindent: true,
+        editor: EditorKind::Code,
+        ..Default::default()
+    }
+}
+
+fn rich_profile() -> Profile {
+    Profile {
+        autopair: false,
+        autoindent: false,
+        review: false,
+        editor: EditorKind::Rich,
+        ..Default::default()
+    }
+}
+
+/// `image` = exe file name, `class` = window class, `title` = window title.
+pub fn for_target(image: &str, class: &str, title: &str) -> Profile {
     let image = image.to_ascii_lowercase();
     let class = class.to_ascii_lowercase();
+    let title = title.to_ascii_lowercase();
 
-    // Assessment sandboxes: CodeMirror/Monaco, always auto-close.
-    let code = ["codility", "hackerrank", "coderpad", "testdome", "codesignal"];
-    if code.iter().any(|k| image.contains(k)) {
-        return Profile {
-            autopair: true,
-            autoindent: true,
-            editor: EditorKind::Code,
-            ..Default::default()
-        };
+    // Dedicated assessment binaries.
+    const CODE_IMAGES: [&str; 5] = ["codility", "hackerrank", "coderpad", "testdome", "codesignal"];
+    if CODE_IMAGES.iter().any(|k| image.contains(k)) {
+        return code_profile();
     }
 
-    // Rich text: re-renders, does not auto-close.
-    if class.contains("chrome_render") || class.contains("mozilla") {
-        // Indistinguishable by class alone (a Docs essay looks like a CoderPad
-        // pane); the HUD sends an explicit `editor` hint which wins over this.
-        return Profile {
-            editor: EditorKind::Rich,
-            review: false,
-            ..Default::default()
-        };
+    // Site titles. These are what a browser tab actually gives us.
+    const CODE_TITLES: [&str; 7] = [
+        "codility",
+        "hackerrank",
+        "coderpad",
+        "testdome",
+        "codesignal",
+        "leetcode",
+        "exercism",
+    ];
+    if CODE_TITLES.iter().any(|k| title.contains(k)) {
+        return code_profile();
+    }
+
+    // Rich editors: re-render, do not auto-close, and the arrow-key walk is
+    // unreliable. Must be checked before the generic browser branch.
+    const RICH_TITLES: [&str; 6] = [
+        "google docs",
+        "docs.google",
+        "notion",
+        "word online",
+        "office.com",
+        "sharepoint",
+    ];
+    if RICH_TITLES.iter().any(|k| title.contains(k)) {
+        return rich_profile();
+    }
+
+    // Unknown browser tab: assume a plain field. No autopair (the safer
+    // failure: a lost closer is easier to spot than a doubled one), caret to
+    // end, review walk left on.
+    const BROWSER_CLASSES: [&str; 5] = [
+        "chrome_widgetwin",
+        "mozilla",
+        "firefox",
+        "applicationframehost",
+        "webview",
+    ];
+    if BROWSER_CLASSES.iter().any(|k| class.contains(k)) {
+        return Profile::default();
     }
 
     Profile::default()
@@ -76,31 +124,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assessment_images_match_code_profile() {
-        for image in ["CoderPad.exe", "hackerrank_helper", "C:\\Apps\\TESTDOME.exe"] {
-            let p = for_target(image, "Chrome_WidgetWin_1");
-            assert_eq!(p.editor, EditorKind::Code, "{image}");
-            assert!(p.autopair && p.autoindent, "{image}");
+    fn assessment_titles_match_code_profile() {
+        for title in [
+            "Codility - Lesson 3",
+            "HackerRank - Algorithms",
+            "CoderPad | Interview",
+            "TestDome - SQL",
+            "CodeSignal - Arcade",
+        ] {
+            let p = for_target("chrome.exe", "Chrome_WidgetWin_1", title);
+            assert_eq!(p.editor, EditorKind::Code, "{title}");
+            assert!(p.autopair && p.autoindent, "{title}");
         }
     }
 
     #[test]
-    fn rich_window_class_matches_rich_profile() {
-        let p = for_target("chrome.exe", "Chrome_RenderWidgetHostHWND");
-        assert_eq!(p.editor, EditorKind::Rich);
-        assert!(!p.review && !p.autopair);
+    fn assessment_images_match_without_a_title() {
+        let p = for_target("CoderPad.exe", "Chrome_WidgetWin_1", "");
+        assert_eq!(p.editor, EditorKind::Code);
+    }
+
+    #[test]
+    fn rich_titles_beat_the_browser_default() {
+        for title in ["Essay - Google Docs", "Notion - Notes"] {
+            let p = for_target("chrome.exe", "Chrome_WidgetWin_1", title);
+            assert_eq!(p.editor, EditorKind::Rich, "{title}");
+            assert!(!p.review && !p.autopair, "{title}");
+        }
+    }
+
+    #[test]
+    fn unknown_browser_tab_is_plain_without_autopair() {
+        let p = for_target("chrome.exe", "Chrome_WidgetWin_1", "Some page");
+        assert_eq!(p.editor, EditorKind::Plain);
+        assert!(!p.autopair && p.review && p.caret_to_end);
     }
 
     #[test]
     fn unknown_target_is_plain() {
-        let p = for_target("notepad.exe", "Edit");
+        let p = for_target("notepad.exe", "Edit", "Untitled - Notepad");
         assert_eq!(p.editor, EditorKind::Plain);
-        assert!(p.review && p.caret_to_end && !p.composite);
+        assert!(p.review && p.caret_to_end && p.composite.is_none());
     }
 
     #[test]
     fn apply_overrides_editor_behaviour_only() {
-        let p = for_target("codility.exe", "");
+        let p = for_target("", "", "Codility");
         let st = apply(&p, Style::default());
         assert_eq!(st.editor, EditorKind::Code);
         assert!(st.autopair && st.autoindent);

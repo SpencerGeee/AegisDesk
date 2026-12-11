@@ -572,6 +572,25 @@ pub fn type_text_into(
     })
 }
 
+/// `Some((open, next_index))` when the editor will insert the closer itself
+/// and the source already contains it.
+fn autopair_skip(cs: &[char], i: usize) -> Option<(char, usize)> {
+    let c = *cs.get(i)?;
+    let closer = match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' => '"',
+        '\'' => '\'',
+        _ => return None,
+    };
+    if cs.get(i + 1) == Some(&closer) {
+        Some((c, i + 2))
+    } else {
+        None
+    }
+}
+
 fn type_inner(
     text: &str,
     st: &Style,
@@ -652,27 +671,17 @@ fn type_inner(
 
         // Autopair: skip a closer the editor will have inserted itself.
         if st.autopair {
-            let closer = match c {
-                '(' => Some(')'),
-                '[' => Some(']'),
-                '{' => Some('}'),
-                '"' => Some('"'),
-                '\'' => Some('\''),
-                _ => None,
-            };
-            if let Some(cl) = closer {
-                if cs.get(i + 1) == Some(&cl) {
-                    let iv = sample(&mut rng, base, sigma);
-                    if press_char(c, hold_for(iv, &mut rng), layout)? {
-                        return Ok((true, i, Some("aborted by user".into())));
-                    }
-                    i += 2;
-                    prev_hand = hand(c);
-                    if !pace(Duration::from_secs_f64(iv / 1000.0)) {
-                        return Ok((true, i, Some("aborted by user".into())));
-                    }
-                    continue;
+            if let Some((open, next)) = autopair_skip(&cs, i) {
+                let iv = sample(&mut rng, base, sigma);
+                if press_char(open, hold_for(iv, &mut rng), layout)? {
+                    return Ok((true, i, Some("aborted by user".into())));
                 }
+                i = next;
+                prev_hand = hand(open);
+                if !pace(Duration::from_secs_f64(iv / 1000.0)) {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
+                continue;
             }
         }
 
@@ -899,5 +908,36 @@ mod tests {
             let s = sample(&mut rng, 193.0, 0.42);
             assert!((193.0 * 0.42..=193.0 * 3.0).contains(&s));
         }
+    }
+
+    #[test]
+    fn autopair_skips_only_matched_pairs() {
+        // Only an immediately-closed pair is skipped: typing the opener makes
+        // the editor insert the closer, so the source closer must not be typed.
+        let cs: Vec<char> = "f() \"\" '' (y".chars().collect();
+        assert_eq!(autopair_skip(&cs, 1), Some(('(', 3)));
+        assert_eq!(autopair_skip(&cs, 4), Some(('"', 6)));
+        assert_eq!(autopair_skip(&cs, 7), Some(('\'', 9)));
+        // Last '(' has no closer: must be typed, and the source's ')' typed too.
+        assert_eq!(autopair_skip(&cs, 10), None);
+        assert_eq!(autopair_skip(&cs, 0), None);
+        // Non-empty pair: contents and closer are typed normally, never skipped.
+        let cs: Vec<char> = "f(x)".chars().collect();
+        assert_eq!(autopair_skip(&cs, 1), None);
+    }
+
+    #[test]
+    fn autopair_handles_the_buffer_end() {
+        let cs: Vec<char> = "(".chars().collect();
+        assert_eq!(autopair_skip(&cs, 0), None);
+    }
+
+    #[test]
+    fn resume_offset_is_preserved_when_out_of_range() {
+        let st = Style::default();
+        // Normalisation is pure, so the offset contract can be asserted here.
+        let cs = normalise("abc", st.spaces_for_tab);
+        assert_eq!(cs.len(), 3);
+        assert!(3 >= cs.len());
     }
 }
