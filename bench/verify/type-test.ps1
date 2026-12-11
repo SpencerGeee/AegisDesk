@@ -31,7 +31,8 @@ $doc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond
 if (-not $doc) { throw "no Document element in Notepad" }
 $tp = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
 
-Write-Host "`nFocus is Notepad. Press the type hotkey (Ctrl+Alt+V)." -ForegroundColor Yellow
+Write-Host "`nFocus is Notepad. Press the type hotkey (Ctrl+Shift+V; Ctrl+Alt+V only if Ctrl+Shift+V was already claimed)." -ForegroundColor Yellow
+Write-Host "The HUD's current answer must be the sample text. This script calls no AI and uses no quota: with quota exhausted, load an archived answer (prev/next in the HUD) and pass its exact folded text via -Expected instead." -ForegroundColor Gray
 if ($Resume) { Write-Host "RESUME MODE: abort mid-run first, then re-trigger." -ForegroundColor Yellow }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
