@@ -8,3 +8,5 @@ src-tauri/binaries/*
 src-tauri/gen/
 *.log
 capture-hook/build/
+bench/verify/*.csv
+bench/verify/capture-matrix.txt
