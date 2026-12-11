@@ -2,7 +2,7 @@
 param(
   [string[]]$Check = @('Windows','Process','Modules','Objects','Tcp','Driver','Hidden','State','Dirs','Services','Affinity','EnumWindows','Rwx','Mz'),
   [Alias('Pid')][int]$ProcessId = 0,
-  [Alias('AppPid')][int]$AppPid = 0,
+  [int]$AppPid = 0,
   [int]$HudHwnd = 0,
   [string]$Ns = 'rh'
 )
