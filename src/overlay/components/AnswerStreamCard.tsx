@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import StreamMarkdown from "../../shared/StreamMarkdown";
 import { useEvent, useLlmStream } from "../../shared/ipc";
@@ -39,6 +39,9 @@ export default function AnswerStreamCard() {
   );
   const s = useLlmStream(handleId);
   const [copied, setCopied] = useState(false);
+  // Char offset of an aborted type run for the answer text it belongs to, so
+  // pressing V again resumes where the caret stopped instead of retyping.
+  const resumeRef = useRef<{ text: string; chars: number }>({ text: "", chars: 0 });
 
   // Archive the live answer once it finishes so it can be revisited after the next one replaces it.
   useEffect(() => {
@@ -76,8 +79,10 @@ export default function AnswerStreamCard() {
       console.warn("answer still streaming");
       return;
     }
+    if (resumeRef.current.text !== full) resumeRef.current = { text: full, chars: 0 };
     try {
-      const report = await typeAnswerText(full, false);
+      const report = await typeAnswerText(full, false, { resumeFrom: resumeRef.current.chars });
+      resumeRef.current.chars = report.aborted ? report.chars : 0;
       if (report.aborted) console.warn("typing stopped:", report.reason);
     } catch (e) {
       console.warn("typing stopped:", e);

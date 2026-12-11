@@ -6,6 +6,7 @@
 pub mod deslop;
 pub mod focus;
 pub mod inject;
+pub mod profile;
 pub mod similarity;
 pub mod typer;
 pub mod typing;

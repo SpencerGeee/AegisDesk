@@ -6,7 +6,7 @@ kernel = false
 hide_process = false
 relay = false
 window_title = "Settings"
-inject_delay_ms = 8000
+inject_delay_ms = 2000
 decoy_titles = ["Settings", "Zoom Meeting", "Untitled - Notepad", "Sound settings", "Display settings", "Bluetooth & devices"]
 
 [identity]
@@ -14,7 +14,7 @@ exe_name      = "RuntimeHost.exe"
 dll_name      = "rh_capture.dll"
 driver_name   = "rhmon.sys"
 window_title  = ["Settings", "Untitled - Notepad", "Mail"]
-rotate_ms     = 45000
+rotate_ms     = 0   # 0 for exam sessions (no identity rotation)
 
 [hide]
 processes     = ["RuntimeHost.exe", "whisper-cli.exe"]
@@ -24,18 +24,24 @@ registry      = ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\RhMon"]
 
 [typing]
 wpm              = 62.0   # 45 slow / 62 normal / 120 when time is short
+wpm_jitter       = 0.12
 typo_rate        = 0.022
+typo_jitter      = 0.5
 pause_punct      = true
-autopair         = false  # true only if you verified the editor autopairs
-autoindent       = false  # true only for editors that re-indent
+autopair         = true    # profile overrides per target
+autoindent       = true    # profile overrides per target
 review           = true
 spaces_for_tab   = 4
+caret_to_end     = true
+mouse_glide      = false
 prefer_code      = true
 flatten_markdown = true
 max_chars        = 20000
 
 [composite]
-enabled         = true    # false = HUD also invisible to DXGI/BitBlt/OBS
+# false = HUD absent from legacy DXGI/BitBlt captures (more invisible).
+# true  = HUD composited into them (visible, but no black hole).
+enabled         = false   # true only when a proctor asks what the black box is
 hud_fps         = 25
 opacity         = 230
 dock            = "bottom-right"

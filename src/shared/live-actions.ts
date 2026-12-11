@@ -21,11 +21,25 @@ export async function triggerAnswer(trigger: AnswerTrigger, promptOverride?: str
 
 export const copyText = (text: string) => invoke<number>("overlay_copy", { text });
 
+/** Editor kind hint for `stealth_type`: explicit overrides the backend's
+ *  per-target profile heuristic (a browser class can't tell Docs from CoderPad). */
+export type EditorKindHint = "plain" | "code" | "rich";
+
 /** Type `text` into the foreground editor via SendInput (Ctrl+Shift+V). The backend
  *  deslops/prepares unless `raw`, restores the remembered foreground window, and
- *  aborts on focus change — see `stealth::typing`. */
-export const typeAnswerText = (text: string, raw = false) =>
-  invoke<T.StealthTypeReport>("stealth_type", { text, raw });
+ *  aborts on focus change — see `stealth::typing`. `resumeFrom` is a character
+ *  offset into the prepared text from a previous aborted report's `chars`. */
+export const typeAnswerText = (
+  text: string,
+  raw = false,
+  opts?: { resumeFrom?: number; editor?: EditorKindHint },
+) =>
+  invoke<T.StealthTypeReport>("stealth_type", {
+    text,
+    raw,
+    resumeFrom: opts?.resumeFrom ?? 0,
+    editor: opts?.editor ?? null,
+  });
 
 export const setPeek = (on: boolean) => invoke<boolean>("overlay_peek", { on });
 

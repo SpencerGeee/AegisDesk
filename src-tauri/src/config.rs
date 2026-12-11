@@ -38,12 +38,16 @@ pub struct Config {
 #[serde(default)]
 pub struct TypingConfig {
     pub wpm: f32,
+    pub wpm_jitter: f32,
     pub typo_rate: f32,
+    pub typo_jitter: f32,
     pub pause_punct: bool,
     pub autopair: bool,
     pub autoindent: bool,
     pub review: bool,
     pub spaces_for_tab: u8,
+    pub caret_to_end: bool,
+    pub mouse_glide: bool,
     pub prefer_code: bool,
     pub flatten_markdown: bool,
     pub max_chars: usize,
@@ -53,12 +57,16 @@ impl Default for TypingConfig {
     fn default() -> Self {
         Self {
             wpm: 62.0,
+            wpm_jitter: 0.12,
             typo_rate: 0.022,
+            typo_jitter: 0.5,
             pause_punct: true,
-            autopair: false,
-            autoindent: false,
+            autopair: true,
+            autoindent: true,
             review: true,
             spaces_for_tab: 4,
+            caret_to_end: true,
+            mouse_glide: false,
             prefer_code: true,
             flatten_markdown: true,
             max_chars: 20_000,
@@ -67,16 +75,12 @@ impl Default for TypingConfig {
 }
 
 /// `[composite]` in rh.toml: whether the HUD is composited into captures.
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// Default `enabled = false` (bool default) is the stealthier default: the
+/// HUD is also absent from legacy DXGI/BitBlt captures.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 pub struct CompositeConfig {
     pub enabled: bool,
-}
-
-impl Default for CompositeConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 pub fn path() -> PathBuf {
@@ -128,6 +132,11 @@ mod tests {
         assert_eq!(cfg.typing.wpm, 62.0);
         assert_eq!(cfg.typing.spaces_for_tab, 4);
         assert_eq!(cfg.typing.max_chars, 20_000);
-        assert!(cfg.composite.enabled);
+        assert!(cfg.typing.prefer_code);
+        assert_eq!(cfg.typing.wpm_jitter, 0.12);
+        assert_eq!(cfg.typing.typo_jitter, 0.5);
+        assert!(cfg.typing.caret_to_end);
+        assert!(!cfg.typing.mouse_glide);
+        assert!(!cfg.composite.enabled);
     }
 }

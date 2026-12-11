@@ -1,25 +1,42 @@
 //! Human-paced synthetic typing via `SendInput`.
 //!
-//! Design rules:
-//! * printable ASCII goes out as a real VK + scan code (+ SHIFT when needed), so
-//!   `keydown.keyCode` is non-zero and matches a physical keyboard; Unicode
-//!   events are reserved for non-ASCII only.
-//! * inter-key latency is log-normal, not uniform, with word-boundary and
-//!   line-start pauses plus a burst floor.
-//! * typos are keyboard-adjacent, and 35% of them are corrected *late* (a few
-//!   more characters are typed before the backspaces), which is what real
-//!   humans do and what a keystroke-replay review expects to see.
-//! * `review` walks back and then returns the caret to the end.
-//! * aborts on foreground change, on `abort()`, and on any `SendInput` shortfall.
+//! Fidelity rules, in order of importance to a keystroke-replay review:
+//! * keydown and keyup are separate `SendInput` calls with a real hold time
+//!   (26-105 ms, scaled to the local interval) — one batch gives zero-length
+//!   holds and identical timestamps.
+//! * pacing uses 1 ms timer resolution plus a sub-millisecond spin tail, so
+//!   gaps are not quantised onto the 15.6 ms default sleep ladder.
+//! * per-run jitter on wpm and typo_rate, so two answers never share a cadence.
+//! * per-character cost: shifted keys, hard reaches, digits and same-hand
+//!   bigrams are slower; bursts are genuinely fast (~30-50 ms).
+//! * an initial dwell before the first key, punctuation and paragraph pauses.
+//! * typos are keyboard-adjacent with a *random* neighbour, 35% corrected late.
+//! * printable ASCII goes out as a real VK + scan code (+ SHIFT), resolved
+//!   against the *target's* keyboard layout; Unicode only off-layout.
+//! * caret is parked at document end, not line end.
+//! * aborts on foreground change, `abort()`, or any `SendInput` shortfall.
+//! * `resume_from` continues a previous run at a character offset.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetCursorPos,
+};
 
 static ABORT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -35,15 +52,33 @@ pub fn progress() -> u32 {
     SENT.load(Ordering::SeqCst)
 }
 
+/// How the target consumes input. `Plain` and `Code` differ only in what the
+/// caller's autopair/autoindent defaults should be; `Rich` skips the review
+/// walk because contenteditable re-renders between arrow keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorKind {
+    Plain,
+    Code,
+    Rich,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Style {
     pub wpm: f32,
+    /// Fractional per-run jitter on wpm (0.12 = +/-12%).
+    pub wpm_jitter: f32,
     pub typo_rate: f32,
+    pub typo_jitter: f32,
     pub pause_punct: bool,
     pub autopair: bool,
     pub autoindent: bool,
     pub review: bool,
     pub spaces_for_tab: u8,
+    /// Park the caret at document end before typing.
+    pub caret_to_end: bool,
+    /// Glide the pointer into the target before typing (no click).
+    pub mouse_glide: bool,
+    pub editor: EditorKind,
     pub seed: u64,
 }
 
@@ -51,12 +86,17 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             wpm: 62.0,
+            wpm_jitter: 0.12,
             typo_rate: 0.022,
+            typo_jitter: 0.5,
             pause_punct: true,
-            autopair: false,   // editor-dependent: default OFF
-            autoindent: false, // editor-dependent: default OFF
+            autopair: true,   // correct for Monaco/CodeMirror
+            autoindent: true, // correct for Monaco/CodeMirror
             review: true,
             spaces_for_tab: 4,
+            caret_to_end: true,
+            mouse_glide: false,
+            editor: EditorKind::Code,
             seed: 0,
         }
     }
@@ -65,6 +105,8 @@ impl Default for Style {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Report {
     pub keystrokes: u32,
+    /// Characters consumed from the normalised source. Feed to `resume_from`
+    /// to continue after an abort.
     pub chars: usize,
     pub ms: u64,
     pub aborted: bool,
@@ -72,7 +114,28 @@ pub struct Report {
 }
 
 const VK_SHIFT_K: VIRTUAL_KEY = VIRTUAL_KEY(0x10);
+const VK_CTRL_K: VIRTUAL_KEY = VIRTUAL_KEY(0x11);
 const SCAN_SHIFT: u16 = 0x2A;
+const SCAN_CTRL: u16 = 0x1D;
+
+/// 1 ms system timer for the duration of a run. Without this every sleep lands
+/// on the 15.6 ms default quantum.
+struct TimerRes;
+impl TimerRes {
+    fn new() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+impl Drop for TimerRes {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
 
 fn is_extended(vk: VIRTUAL_KEY) -> bool {
     matches!(
@@ -126,29 +189,34 @@ fn send(evs: &[INPUT]) -> Result<(), String> {
     let n = unsafe { SendInput(evs, std::mem::size_of::<INPUT>() as i32) } as usize;
     if n != evs.len() {
         return Err(format!(
-            "SendInput inserted {n}/{} (secure desktop?)",
+            "SendInput inserted {n}/{} (secure desktop or UIPI block)",
             evs.len()
         ));
     }
     Ok(())
 }
 
-/// Resolve a character to (VK, needs-shift). `None` = not on the layout.
-fn resolve(c: char) -> Option<(VIRTUAL_KEY, bool)> {
-    let r = unsafe { VkKeyScanW(c as u16) };
+/// Resolve a character against `layout`. `None` = use the Unicode path.
+/// Ctrl/AltGr-bearing results are also `None`: sending them as a bare VK pair
+/// produces the wrong glyph, and the Unicode path is always correct.
+fn resolve(c: char, layout: HKL) -> Option<(VIRTUAL_KEY, bool)> {
+    let r = unsafe { VkKeyScanExW(c as u16, layout) };
     if r == -1 {
         return None;
     }
-    let vk = VIRTUAL_KEY((r as u16) & 0xFF);
-    let shift = ((r as u16) >> 8) & 0x1 != 0;
+    let r = r as u16;
+    if r & 0x6 != 0 {
+        return None;
+    }
+    let vk = VIRTUAL_KEY(r & 0xFF);
     if vk.0 == 0 {
         return None;
     }
-    Some((vk, shift))
+    Some((vk, r & 0x1 != 0))
 }
 
-fn scan_of(vk: VIRTUAL_KEY) -> u16 {
-    let s = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+fn scan_of(vk: VIRTUAL_KEY, layout: HKL) -> u16 {
+    let s = unsafe { MapVirtualKeyExW(vk.0 as u32, MAPVK_VK_TO_VSC, layout) } as u16;
     if s == 0 {
         vk.0
     } else {
@@ -156,42 +224,97 @@ fn scan_of(vk: VIRTUAL_KEY) -> u16 {
     }
 }
 
-fn press_char(c: char) -> Result<(), String> {
-    // Count one per keypress, not per INPUT event (shifted chars send 4 events).
-    let r = match resolve(c) {
+/// Down and up event sets for one character, split so a real hold can elapse.
+fn events_for(c: char, layout: HKL) -> (Vec<INPUT>, Vec<INPUT>) {
+    match resolve(c, layout) {
         Some((vk, shift)) => {
-            let scan = scan_of(vk);
+            let scan = scan_of(vk, layout);
             let ext = is_extended(vk);
             if shift {
-                send(&[
-                    key_ev(VK_SHIFT_K, SCAN_SHIFT, false, false),
-                    key_ev(vk, scan, false, ext),
-                    key_ev(vk, scan, true, ext),
-                    key_ev(VK_SHIFT_K, SCAN_SHIFT, true, false),
-                ])
+                (
+                    vec![
+                        key_ev(VK_SHIFT_K, SCAN_SHIFT, false, false),
+                        key_ev(vk, scan, false, ext),
+                    ],
+                    vec![
+                        key_ev(vk, scan, true, ext),
+                        key_ev(VK_SHIFT_K, SCAN_SHIFT, true, false),
+                    ],
+                )
             } else {
-                send(&[
-                    key_ev(vk, scan, false, ext),
-                    key_ev(vk, scan, true, ext),
-                ])
+                (
+                    vec![key_ev(vk, scan, false, ext)],
+                    vec![key_ev(vk, scan, true, ext)],
+                )
             }
         }
-        None => send(&[unicode_ev(c, false), unicode_ev(c, true)]),
-    };
-    r?;
-    SENT.fetch_add(1, Ordering::SeqCst);
-    Ok(())
+        None => (vec![unicode_ev(c, false)], vec![unicode_ev(c, true)]),
+    }
 }
 
-fn press_vk(vk: VIRTUAL_KEY) -> Result<(), String> {
-    let scan = scan_of(vk);
+/// Coarse sleep + sub-millisecond spin. `false` = aborted.
+fn pace(d: Duration) -> bool {
+    if d.is_zero() {
+        return !ABORT.load(Ordering::Relaxed);
+    }
+    let spin = Duration::from_micros(900).min(d);
+    let coarse = d - spin;
+    let mut slept = Duration::ZERO;
+    while slept < coarse {
+        if ABORT.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = Duration::from_micros(1500).min(coarse - slept);
+        sleep(step);
+        slept += step;
+    }
+    let end = Instant::now() + spin;
+    while Instant::now() < end {
+        if ABORT.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    true
+}
+
+fn press_char(c: char, hold_ms: f64, layout: HKL) -> Result<bool, String> {
+    let (down, up) = events_for(c, layout);
+    send(&down)?;
+    let aborted = !pace(Duration::from_secs_f64(hold_ms.max(1.0) / 1000.0));
+    send(&up)?; // always release, even on abort, so no key sticks
+    SENT.fetch_add(1, Ordering::Relaxed);
+    Ok(aborted)
+}
+
+fn press_vk(vk: VIRTUAL_KEY, layout: HKL) -> Result<bool, String> {
+    let scan = scan_of(vk, layout);
     let ext = is_extended(vk);
-    send(&[key_ev(vk, scan, false, ext), key_ev(vk, scan, true, ext)])?;
-    SENT.fetch_add(1, Ordering::SeqCst);
-    Ok(())
+    send(&[key_ev(vk, scan, false, ext)])?;
+    let aborted = !pace(Duration::from_millis(38));
+    send(&[key_ev(vk, scan, true, ext)])?;
+    SENT.fetch_add(1, Ordering::Relaxed);
+    Ok(aborted)
 }
 
-fn neighbour(c: char) -> Option<char> {
+fn press_ctrl_vk(vk: VIRTUAL_KEY, layout: HKL) -> Result<bool, String> {
+    let scan = scan_of(vk, layout);
+    let ext = is_extended(vk);
+    send(&[
+        key_ev(VK_CTRL_K, SCAN_CTRL, false, false),
+        key_ev(vk, scan, false, ext),
+    ])?;
+    let aborted = !pace(Duration::from_millis(42));
+    send(&[
+        key_ev(vk, scan, true, ext),
+        key_ev(VK_CTRL_K, SCAN_CTRL, true, false),
+    ])?;
+    SENT.fetch_add(1, Ordering::Relaxed);
+    Ok(aborted)
+}
+
+/// Random keyboard neighbour. Picks from the whole set, not just the first.
+fn neighbour(c: char, rng: &mut StdRng) -> Option<char> {
     let n = match c.to_ascii_lowercase() {
         'q' => "wa",
         'w' => "qes",
@@ -231,12 +354,57 @@ fn neighbour(c: char) -> Option<char> {
         '0' => "9p",
         _ => return None,
     };
-    let pick = n.as_bytes()[0] as char; // deterministic; caller may vary
+    let pick = n.as_bytes()[rng.gen_range(0..n.len())] as char;
     Some(if c.is_ascii_uppercase() {
         pick.to_ascii_uppercase()
     } else {
         pick
     })
+}
+
+/// Per-character difficulty multiplier. >1.0 = slower.
+fn char_cost(c: char) -> f64 {
+    let mut m = 1.0;
+    if c.is_ascii_uppercase() {
+        m += 0.16;
+    }
+    if matches!(
+        c,
+        '~' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '_' | '+'
+            | '{' | '}' | '|' | ':' | '"' | '<' | '>' | '?'
+    ) {
+        m += 0.24;
+    }
+    if matches!(c.to_ascii_lowercase(), 'b' | 'y' | 'p' | 'q' | 'z' | 'x' | 'j' | 'k') {
+        m += 0.10;
+    }
+    if c.is_ascii_digit() {
+        m += 0.08;
+    }
+    m
+}
+
+fn hand(c: char) -> Option<u8> {
+    match c.to_ascii_lowercase() {
+        'q' | 'w' | 'e' | 'r' | 't' | 'a' | 's' | 'd' | 'f' | 'g' | 'z' | 'x' | 'c'
+        | 'v' | 'b' | '1' | '2' | '3' | '4' | '5' | '`' => Some(0),
+        'y' | 'u' | 'i' | 'o' | 'p' | 'h' | 'j' | 'k' | 'l' | 'n' | 'm' | '6' | '7'
+        | '8' | '9' | '0' | '-' | '=' => Some(1),
+        _ => None,
+    }
+}
+
+/// Log-normal sample, clamped. Skewed right like real inter-key latency.
+fn sample(rng: &mut StdRng, base: f64, sigma: f64) -> f64 {
+    let u1: f64 = rng.gen_range(1e-9..1.0);
+    let u2: f64 = rng.gen_range(0.0..1.0);
+    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+    (base * (sigma * z).exp()).clamp(base * 0.42, base * 3.0)
+}
+
+fn hold_for(interval: f64, rng: &mut StdRng) -> f64 {
+    let h = interval * rng.gen_range(0.30..0.58);
+    h.clamp(26.0, 105.0).min(interval * 0.78)
 }
 
 fn normalise(text: &str, spaces_for_tab: u8) -> Vec<char> {
@@ -254,18 +422,131 @@ fn normalise(text: &str, spaces_for_tab: u8) -> Vec<char> {
     out
 }
 
-pub fn type_text(text: &str, st: &Style) -> Result<Report, String> {
-    let target = unsafe { GetForegroundWindow() };
-    type_text_into(text, st, target)
+fn token_elevated(h: HANDLE) -> Option<bool> {
+    let mut tok = HANDLE::default();
+    unsafe { OpenProcessToken(h, TOKEN_QUERY, &mut tok) }.ok()?;
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            tok,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(tok) };
+    ok.ok()?;
+    Some(elev.TokenIsElevated != 0)
 }
 
-/// Type into `target`. Fails fast if it is not foreground.
-pub fn type_text_into(text: &str, st: &Style, target: HWND) -> Result<Report, String> {
+fn self_elevated() -> bool {
+    unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            GetCurrentProcessId(),
+        )
+    }
+    .ok()
+    .and_then(|h| {
+        let r = token_elevated(h);
+        let _ = unsafe { CloseHandle(h) };
+        r
+    })
+    .unwrap_or(false)
+}
+
+/// UIPI: an unelevated process cannot inject into an elevated window, and
+/// `SendInput` silently reports success while dropping every event.
+fn check_uipi(target: HWND) -> Result<(), String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    if pid == 0 {
+        return Ok(());
+    }
+    let Ok(h) =
+        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return Ok(());
+    };
+    let target_elev = token_elevated(h);
+    let _ = unsafe { CloseHandle(h) };
+    if target_elev == Some(true) && !self_elevated() {
+        return Err("target runs elevated; relaunch AegisDesk as administrator".into());
+    }
+    Ok(())
+}
+
+fn on_secure_desktop() -> bool {
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(d) => {
+            let _ = unsafe { CloseDesktop(d) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn wait_foreground(target: HWND, budget: Duration) -> bool {
+    let end = Instant::now() + budget;
+    loop {
+        if unsafe { GetForegroundWindow() } == target {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        sleep(Duration::from_millis(12));
+    }
+}
+
+fn glide_to(target: HWND, rng: &mut StdRng) {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(target, &mut r) }.is_err() {
+        return;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w < 40 || h < 40 {
+        return;
+    }
+    let mut from = POINT::default();
+    if unsafe { GetCursorPos(&mut from) }.is_err() {
+        return;
+    }
+    let to = POINT {
+        x: r.left + w / 2 + rng.gen_range(-w / 5..w / 5),
+        y: r.top + h / 2 + rng.gen_range(-h / 5..h / 5),
+    };
+    let steps = rng.gen_range(8..15);
+    for s in 1..=steps {
+        let t = s as f64 / steps as f64;
+        let e = t * t * (3.0 - 2.0 * t); // smoothstep
+        let x = from.x as f64 + (to.x - from.x) as f64 * e;
+        let y = from.y as f64 + (to.y - from.y) as f64 * e;
+        unsafe { SetCursorPos(x.round() as i32, y.round() as i32) }.ok();
+        if !pace(Duration::from_millis(rng.gen_range(11..23))) {
+            return;
+        }
+    }
+}
+
+pub fn type_text(text: &str, st: &Style) -> Result<Report, String> {
+    let target = unsafe { GetForegroundWindow() };
+    type_text_into(text, st, target, 0)
+}
+
+/// Type into `target`, starting at character offset `resume_from` of the
+/// normalised source (non-zero only to continue an aborted run whose caret
+/// is still parked at that offset). Fails fast if it is not foreground.
+pub fn type_text_into(
+    text: &str,
+    st: &Style,
+    target: HWND,
+    resume_from: usize,
+) -> Result<Report, String> {
     if target.0.is_null() {
         return Err("no target window to type into".into());
-    }
-    if unsafe { GetForegroundWindow() } != target {
-        return Err("target window is not foreground".into());
     }
     // Claim the typer atomically so two hotkey presses cannot interleave.
     if ACTIVE
@@ -278,7 +559,7 @@ pub fn type_text_into(text: &str, st: &Style, target: HWND) -> Result<Report, St
     SENT.store(0, Ordering::SeqCst);
     let started = Instant::now();
 
-    let result = type_inner(text, st, target);
+    let result = type_inner(text, st, target, resume_from);
     ACTIVE.store(false, Ordering::SeqCst);
 
     let (aborted, chars, reason) = result?;
@@ -291,189 +572,277 @@ pub fn type_text_into(text: &str, st: &Style, target: HWND) -> Result<Report, St
     })
 }
 
-fn type_inner(text: &str, st: &Style, target: HWND) -> Result<(bool, usize, Option<String>), String> {
+fn type_inner(
+    text: &str,
+    st: &Style,
+    target: HWND,
+    resume_from: usize,
+) -> Result<(bool, usize, Option<String>), String> {
     let cs = normalise(text, st.spaces_for_tab);
-    if cs.is_empty() {
-        return Ok((false, 0, None));
+    if cs.is_empty() || resume_from >= cs.len() {
+        return Ok((false, resume_from, None));
     }
 
+    let _timer = TimerRes::new();
     let mut rng: StdRng = if st.seed == 0 {
         StdRng::from_entropy()
     } else {
         StdRng::seed_from_u64(st.seed)
     };
-    // `target` was claimed/verified foreground by type_text_into; the focus
-    // guard below re-checks it periodically against this captured HWND.
 
-    let base = (60_000.0 / (st.wpm.clamp(20.0, 140.0) * 5.0)).max(12.0);
+    // Per-run cadence. Two answers in one session must not share a mean.
+    let wpm = (st.wpm as f64 * (1.0 + st.wpm_jitter as f64 * rng.gen_range(-1.0..1.0)))
+        .clamp(20.0, 150.0);
+    let typo_rate =
+        (st.typo_rate as f64 * (1.0 + st.typo_jitter as f64 * rng.gen_range(-1.0..1.0)))
+            .clamp(0.0, 0.12);
+    let base = (60_000.0 / (wpm * 5.0)).max(14.0);
     let sigma = 0.42_f64;
 
-    let mut i = 0usize;
-    let mut guard = 0u32;
-    let mut burst = 0u32;
+    // Pre-flight: foreground, secure desktop, UIPI.
+    if !wait_foreground(target, Duration::from_millis(700)) {
+        return Err("target window is not foreground".into());
+    }
+    if on_secure_desktop() {
+        return Err("a secure desktop (UAC / lock screen) has focus".into());
+    }
+    check_uipi(target)?;
 
-    macro_rules! delay {
-        ($ms:expr) => {{
-            // Callers pass ints and floats (base is f32); normalise to f64.
-            let ms = ($ms) as f64;
-            if ms > 0.0 {
-                let total = Duration::from_millis(ms as u64);
-                let step = Duration::from_millis(10);
-                let mut slept = Duration::ZERO;
-                while slept < total {
-                    if ABORT.load(Ordering::SeqCst) {
-                        return Ok((true, i, Some("aborted by user".into())));
-                    }
-                    sleep(step.min(total - slept));
-                    slept += step;
-                }
-            }
-        }};
+    let mut tid = 0u32;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut tid)) };
+    let layout = unsafe { GetKeyboardLayout(tid) };
+
+    if st.mouse_glide {
+        glide_to(target, &mut rng);
     }
 
-    macro_rules! check_focus {
-        () => {{
-            guard += 1;
-            if guard % 12 == 0 {
-                if ABORT.load(Ordering::SeqCst) {
-                    return Ok((true, i, Some("aborted by user".into())));
-                }
-                if unsafe { GetForegroundWindow() } != target {
-                    return Ok((true, i, Some("foreground window changed".into())));
-                }
+    // Humans sit in a field before the first keystroke.
+    if !pace(Duration::from_millis(rng.gen_range(520..1600))) {
+        return Ok((true, resume_from, Some("aborted by user".into())));
+    }
+    // On resume the caret is already parked at the offset where the aborted
+    // run stopped; Ctrl+End would jump it past the resume point.
+    if st.caret_to_end && resume_from == 0 {
+        if press_ctrl_vk(VK_END, layout)? {
+            return Ok((true, resume_from, Some("aborted by user".into())));
+        }
+        if !pace(Duration::from_millis(rng.gen_range(90..240))) {
+            return Ok((true, resume_from, Some("aborted by user".into())));
+        }
+    }
+
+    let mut i = resume_from;
+    let mut burst = 0u32;
+    let mut prev_hand: Option<u8> = None;
+
+    macro_rules! guard {
+        ($at:expr) => {{
+            if ABORT.load(Ordering::SeqCst) {
+                return Ok((true, $at, Some("aborted by user".into())));
+            }
+            if unsafe { GetForegroundWindow() } != target {
+                return Ok((true, $at, Some("foreground window changed".into())));
             }
         }};
     }
 
     while i < cs.len() {
+        guard!(i);
         let c = cs[i];
 
-        // Autopair: only skip a closer when the editor just inserted it.
-        if st.autopair && matches!(c, '(' | '[' | '{') {
+        // Autopair: skip a closer the editor will have inserted itself.
+        if st.autopair {
             let closer = match c {
-                '(' => ')',
-                '[' => ']',
-                _ => '}',
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                _ => None,
             };
-            if cs.get(i + 1) == Some(&closer) {
-                press_char(c)?;
-                i += 2;
-                let extra = rng.gen_range(0..(base as u64).max(1));
-                delay!((base as u64) + extra);
-                continue;
+            if let Some(cl) = closer {
+                if cs.get(i + 1) == Some(&cl) {
+                    let iv = sample(&mut rng, base, sigma);
+                    if press_char(c, hold_for(iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    i += 2;
+                    prev_hand = hand(c);
+                    if !pace(Duration::from_secs_f64(iv / 1000.0)) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    continue;
+                }
             }
         }
 
         if c == '\n' {
-            press_vk(VK_RETURN)?;
+            if press_vk(VK_RETURN, layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
             i += 1;
-            delay!(rng.gen_range(150..420));
+            if !pace(Duration::from_millis(rng.gen_range(140..400))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if cs.get(i) == Some(&'\n') {
+                // Paragraph break: a real breath, not another line step.
+                if !pace(Duration::from_millis(rng.gen_range(300..900))) {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
+            }
             if st.autoindent {
                 while i < cs.len() && cs[i] == ' ' {
                     i += 1;
                 }
             }
             burst = 0;
+            prev_hand = None;
             continue;
         }
 
-        // Typo, possibly corrected late.
+        // Typo, sometimes corrected late.
         let mut typed_extra = 0usize;
         let mut late: Vec<char> = Vec::new();
         let mut corrected_late = false;
 
-        if rng.gen::<f32>() < st.typo_rate && c.is_ascii_alphanumeric() {
-            if let Some(w) = neighbour(c) {
-                let late_fix = rng.gen::<f32>() < 0.35;
-                press_char(w)?;
+        if rng.gen::<f64>() < typo_rate && c.is_ascii_alphanumeric() {
+            if let Some(w) = neighbour(c, &mut rng) {
+                let late_fix = rng.gen::<f64>() < 0.35;
+                let w_iv = sample(&mut rng, base, sigma) * 0.9;
+                if press_char(w, hold_for(w_iv, &mut rng), layout)? {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
                 if late_fix {
                     let k = rng.gen_range(1..=3usize);
                     for _ in 0..k {
-                        let n = *cs.get(i + 1 + typed_extra).unwrap_or(&' ');
+                        let Some(&n) = cs.get(i + 1 + typed_extra) else {
+                            break;
+                        };
                         if n == '\n' {
                             break;
                         }
-                        press_char(n)?;
+                        let n_iv = sample(&mut rng, base, sigma) * 0.9;
+                        if press_char(n, hold_for(n_iv, &mut rng), layout)? {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
                         late.push(n);
                         typed_extra += 1;
-                        delay!(base * 0.9);
+                        if !pace(Duration::from_secs_f64(n_iv / 1000.0)) {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
                     }
-                    delay!(rng.gen_range(220..560));
-                    check_focus!();
+                    if !pace(Duration::from_millis(rng.gen_range(210..560))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    guard!(i);
                     for _ in 0..(late.len() + 1) {
-                        press_vk(VK_BACK)?;
+                        if press_vk(VK_BACK, layout)? {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
                     }
-                    delay!(rng.gen_range(70..170));
-                    // Retype the intended char first, then the late chars:
-                    // retyping them first would leave them before `c`.
-                    press_char(c)?;
+                    if !pace(Duration::from_millis(rng.gen_range(70..170))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    // Intended char first, then the late chars back.
+                    let c_iv = sample(&mut rng, base, sigma) * 0.85;
+                    if press_char(c, hold_for(c_iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if !pace(Duration::from_secs_f64(c_iv / 1000.0)) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
                     corrected_late = true;
                     for n in &late {
-                        press_char(*n)?;
-                        delay!(base * 0.85);
+                        let n_iv = sample(&mut rng, base, sigma) * 0.85;
+                        if press_char(*n, hold_for(n_iv, &mut rng), layout)? {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
+                        if !pace(Duration::from_secs_f64(n_iv / 1000.0)) {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
                     }
                     i += typed_extra + 1;
+                    prev_hand = late.last().and_then(|n| hand(*n)).or_else(|| hand(c));
                 } else {
-                    delay!(rng.gen_range(90..210));
-                    press_vk(VK_BACK)?;
-                    delay!(rng.gen_range(55..140));
+                    if !pace(Duration::from_millis(rng.gen_range(85..205))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    guard!(i);
+                    if press_vk(VK_BACK, layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if !pace(Duration::from_millis(rng.gen_range(55..140))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
                 }
             }
         }
 
         if !corrected_late {
-            check_focus!();
-            press_char(c)?;
+            let mut iv = sample(&mut rng, base, sigma) * char_cost(c);
+            if burst > 0 {
+                burst -= 1;
+                iv *= rng.gen_range(0.32..0.46);
+            }
+            if let (Some(a), Some(b)) = (prev_hand, hand(c)) {
+                if a == b {
+                    iv *= 1.10;
+                }
+            }
+            if press_char(c, hold_for(iv, &mut rng), layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
             i += 1;
-        }
-        // Late correction already advanced `i` past `c` and the retyped chars;
-        // the delay below still polls ABORT, and check_focus runs next char.
+            prev_hand = hand(c);
 
-        // Latency: log-normal body, burst floor, word and punctuation pauses.
-        let mut d = if burst > 0 {
-            burst -= 1;
-            rng.gen_range(0..9) as f64
-        } else {
-            let z = {
-                let u1: f64 = rng.gen_range(1e-9..1.0);
-                let u2: f64 = rng.gen_range(0.0..1.0);
-                (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-            };
-            (base as f64 * (sigma * z).exp()).clamp(base as f64 * 0.45, base as f64 * 2.8)
-        };
-
-        if rng.gen::<f32>() < 0.12 {
-            burst = rng.gen_range(2..5);
+            let mut gap = iv;
+            if st.pause_punct && matches!(c, '.' | ',' | ';' | ':' | ')' | '}') {
+                gap += rng.gen_range(105.0..380.0);
+            }
+            if c == ' ' && cs.get(i).is_some_and(|n| n.is_ascii_alphanumeric()) {
+                gap += rng.gen_range(18.0..110.0);
+            }
+            if rng.gen::<f64>() < 0.03 {
+                gap += rng.gen_range(380.0..1400.0); // think
+            }
+            if rng.gen::<f64>() < 0.12 {
+                burst = rng.gen_range(2..5);
+            }
+            if !pace(Duration::from_secs_f64(gap / 1000.0)) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
         }
-
-        if st.pause_punct && matches!(c, '.' | ',' | ';' | ':' | ')' | '}') {
-            d += rng.gen_range(110..380) as f64;
-        }
-        if c == ' ' && cs.get(i).is_some_and(|n| n.is_ascii_alphanumeric()) {
-            d += rng.gen_range(20..110) as f64;
-        }
-        if rng.gen::<f32>() < 0.03 {
-            d += rng.gen_range(400..1400) as f64;
-        }
-
-        delay!(d as u64);
     }
 
-    if st.review {
+    // Contenteditable re-renders between arrow keys; the walk is unreliable
+    // there, and Ctrl+End alone is enough to park the caret.
+    if st.review && st.editor != EditorKind::Rich {
         let lines = cs.iter().filter(|c| **c == '\n').count();
         let up = lines.min(6);
         for _ in 0..up {
-            press_vk(VK_UP)?;
-            delay!(rng.gen_range(160..420));
+            if press_vk(VK_UP, layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if !pace(Duration::from_millis(rng.gen_range(150..400))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
         }
         for _ in 0..up {
-            press_vk(VK_DOWN)?;
-            delay!(rng.gen_range(120..300));
+            if press_vk(VK_DOWN, layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if !pace(Duration::from_millis(rng.gen_range(115..290))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
         }
-        // UP clamps the caret to the shorter line; DOWN does not restore the
-        // column, so without this the next character lands at the wrong indent.
-        press_vk(VK_END)?;
-        delay!(rng.gen_range(90..220));
+    }
+    if st.review || st.caret_to_end {
+        // Document end, not line end: UP/DOWN clamp columns in Monaco and
+        // CodeMirror, and END only reaches the visual line.
+        if press_ctrl_vk(VK_END, layout)? {
+            return Ok((true, i, Some("aborted by user".into())));
+        }
+        let _ = pace(Duration::from_millis(rng.gen_range(90..220)));
     }
 
     Ok((false, i, None))
@@ -498,8 +867,37 @@ mod tests {
 
     #[test]
     fn neighbours_are_adjacent_and_case_preserving() {
-        assert_eq!(neighbour('D'), Some('S'));
-        assert_eq!(neighbour('q'), Some('w'));
-        assert_eq!(neighbour('#'), None);
+        let mut rng = StdRng::seed_from_u64(7);
+        assert!("wa".contains(neighbour('q', &mut rng).unwrap()));
+        assert!(neighbour('D', &mut rng).unwrap().is_ascii_uppercase());
+        assert!(neighbour('#', &mut rng).is_none());
+    }
+
+    #[test]
+    fn shifted_and_rare_chars_cost_more() {
+        assert!(char_cost('A') > char_cost('a'));
+        assert!(char_cost('{') > char_cost('e'));
+        assert!(char_cost('b') > char_cost('e'));
+    }
+
+    #[test]
+    fn hold_always_fits_inside_its_interval() {
+        // Intervals below ~34 ms cannot satisfy both the 26 ms hold floor and
+        // the 78%-of-interval cap, so sample from 40 ms up.
+        let mut rng = StdRng::seed_from_u64(11);
+        for _ in 0..500 {
+            let iv = 40.0 + rng.gen_range(0.0..300.0);
+            let h = hold_for(iv, &mut rng);
+            assert!(h >= 26.0 - 0.001 && h <= iv * 0.78 + 0.001);
+        }
+    }
+
+    #[test]
+    fn samples_are_clamped_and_positive() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for _ in 0..2000 {
+            let s = sample(&mut rng, 193.0, 0.42);
+            assert!((193.0 * 0.42..=193.0 * 3.0).contains(&s));
+        }
     }
 }

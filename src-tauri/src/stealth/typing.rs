@@ -3,24 +3,81 @@
 //! Ctrl+Shift+C = copy (paste, visible in the replay).
 //! Ctrl+Shift+V = type (SendInput, invisible).
 
-use super::{deslop, focus, typer};
+use super::{deslop, focus, profile, typer};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 
 fn style_from_config() -> typer::Style {
     let c = crate::config::typing();
     typer::Style {
         wpm: c.wpm,
+        wpm_jitter: c.wpm_jitter,
         typo_rate: c.typo_rate,
+        typo_jitter: c.typo_jitter,
         pause_punct: c.pause_punct,
         autopair: c.autopair,
         autoindent: c.autoindent,
         review: c.review,
         spaces_for_tab: c.spaces_for_tab,
+        caret_to_end: c.caret_to_end,
+        mouse_glide: c.mouse_glide,
+        // Placeholder: `profile::apply` overwrites this from the matched
+        // target profile, and an explicit HUD `editor` hint wins over that.
+        editor: typer::EditorKind::Plain,
         seed: 0,
     }
 }
 
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Image file name of the process owning `h` (e.g. `CoderPad.exe`), or empty
+/// when it cannot be read. Only used to match a typing profile.
+fn image_name_of(h: HWND) -> String {
+    let pid = pid_of(h);
+    if pid == 0 {
+        return String::new();
+    }
+    let Ok(proc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(proc, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    let _ = unsafe { CloseHandle(proc) };
+    if ok.is_err() {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string()
+}
+
+/// Window class name of `h`, or empty when it cannot be read.
+fn class_name_of(h: HWND) -> String {
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
+}
+
 #[tauri::command]
-pub async fn stealth_type(text: String, raw: Option<bool>) -> Result<typer::Report, String> {
+pub async fn stealth_type(
+    text: String,
+    raw: Option<bool>,
+    resume_from: Option<usize>,
+    editor: Option<String>,
+) -> Result<typer::Report, String> {
     if typer::is_active() {
         return Err("already typing".into());
     }
@@ -43,16 +100,48 @@ pub async fn stealth_type(text: String, raw: Option<bool>) -> Result<typer::Repo
     } else {
         prepared
     };
+    // An explicit HUD hint beats the profile heuristic: a browser window
+    // class cannot distinguish a Docs essay from a CoderPad pane.
+    let hint = match editor.as_deref() {
+        Some("code") => Some(typer::EditorKind::Code),
+        Some("rich") => Some(typer::EditorKind::Rich),
+        Some("plain") => Some(typer::EditorKind::Plain),
+        _ => None,
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         // Never type into our own HUD: hand focus back to the editor first and
         // fail loudly if we cannot, rather than typing into whatever has focus.
+        // Bounded poll: a slow foreground restore must not fail the run, and
+        // the deadline must bound the null case too (parenthesise the `||`).
         focus::restore_previous()?;
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        let target = unsafe {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        let mut target = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
         };
-        typer::type_text_into(&cut, &style_from_config(), target)
+        while (target.0.is_null() || std::process::id() == pid_of(target))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            target = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+            };
+        }
+        if target.0.is_null() || std::process::id() == pid_of(target) {
+            return Err("no foreground window to type into".into());
+        }
+
+        let prof = profile::for_target(&image_name_of(target), &class_name_of(target));
+        crate::win32::capture::set_live(prof.composite);
+
+        let mut st = profile::apply(&prof, style_from_config());
+        if let Some(kind) = hint {
+            st.editor = kind;
+            if kind == typer::EditorKind::Rich {
+                st.review = false;
+            }
+        }
+        typer::type_text_into(&cut, &st, target, resume_from.unwrap_or(0))
     })
     .await
     .map_err(|e| e.to_string())?
