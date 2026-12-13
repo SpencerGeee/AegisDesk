@@ -208,7 +208,7 @@ export default function OverlayApp() {
               ))}
             </div>
           )}
-          <AnswerStreamCard cap={preset.maxChars} />
+          <AnswerStreamCard cap={preset.maxChars} holdPeek={preset.peekOnly} />
           <AskBar onDone={() => !hasAnswer && setAsk(false)} />
           {notices && <Notices />}
         </div>

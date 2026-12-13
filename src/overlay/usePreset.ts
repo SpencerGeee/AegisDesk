@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getCurrentWindow, LogicalPosition } from "@tauri-apps/api/window";
+import { currentMonitor, getCurrentWindow, LogicalPosition } from "@tauri-apps/api/window";
 import { api } from "../shared/ipc";
 import { byId, pickPreset, readPresetId, writePresetId, type Preset } from "./presets";
 import { screenText } from "./useSolve";
@@ -7,23 +7,47 @@ import { screenText } from "./useSolve";
 /** Leave room for a taskbar without measuring it. */
 const EDGE = 8;
 
+/**
+ * Dock on the monitor the HUD is currently on, not the primary one. `window.screen`
+ * is always the primary, which yanks the HUD back off a second monitor every time
+ * a preset applies.
+ *
+ * Uses the monitor's workArea (excludes taskbars/docks) rather than its full size,
+ * so a bottom dock sits above the taskbar instead of under it.
+ */
 async function dock(preset: Preset): Promise<void> {
   const win = getCurrentWindow();
-  const screen = window.screen;
   for (const delay of [80, 320]) {
     await new Promise((r) => setTimeout(r, delay));
     try {
-      // outerSize() is physical px; window.screen / LogicalPosition are logical — convert or the
-      // HUD lands off-centre (and partly off-screen) on any scaled display.
       const scale = await win.scaleFactor();
       const size = await win.outerSize();
       const w = size.width / scale;
       const h = size.height / scale;
+
+      const mon = await currentMonitor();
+      const area = mon
+        ? {
+            x: mon.workArea.position.x / mon.scaleFactor,
+            y: mon.workArea.position.y / mon.scaleFactor,
+            w: mon.workArea.size.width / mon.scaleFactor,
+            h: mon.workArea.size.height / mon.scaleFactor,
+          }
+        : {
+            x: 0,
+            y: 0,
+            w: window.screen.availWidth,
+            h: window.screen.availHeight,
+          };
+
       const x =
         preset.dock === "bottom-right"
-          ? Math.max(0, screen.availWidth - w - 24)
-          : Math.round((screen.availWidth - w) / 2);
-      const y = preset.dock === "top-center" ? 12 : Math.max(0, screen.availHeight - h - EDGE);
+          ? area.x + Math.max(0, area.w - w - 24)
+          : area.x + Math.round((area.w - w) / 2);
+      const y =
+        preset.dock === "top-center"
+          ? area.y + 12
+          : area.y + Math.max(0, area.h - h - EDGE);
       await win.setPosition(new LogicalPosition(Math.round(x), Math.round(y)));
     } catch {
       return;
@@ -39,8 +63,6 @@ export function usePreset(onApply: (p: Preset) => void) {
   const [preset, setPreset] = useState<Preset>(() => byId(readPresetId()));
   const [locked, setLocked] = useState(() => readPresetId() !== "default");
   const lastId = useRef(preset.id);
-  // Keep the callback in a ref so an inline onApply from the caller doesn't rebuild apply/observe
-  // (and re-fire the mount effect) on every render.
   const onApplyRef = useRef(onApply);
   onApplyRef.current = onApply;
 

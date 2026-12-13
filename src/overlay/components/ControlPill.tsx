@@ -196,7 +196,7 @@ export default function ControlPill({
           <Item icon={<Keyboard size={13} />} label="Shortcuts" onClick={run(onKeys)} />
           <Item icon={<RotateCcw size={13} />} label="Reset conversation" kbd="Ctrl ⇧ R" onClick={run(() => api.resetSession())} />
           <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] uppercase tracking-wide text-zinc-50/40">Platform</div>
-          <div className="flex flex-wrap gap-1 px-2 pb-1.5">
+          <div className="scroll-thin flex max-h-[168px] flex-wrap gap-1 overflow-y-auto px-2 pb-1.5">
             {PRESETS.map((p) => (
               <button
                 key={p.id}

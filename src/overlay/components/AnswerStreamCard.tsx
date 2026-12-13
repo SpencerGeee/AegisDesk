@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import StreamMarkdown from "../../shared/StreamMarkdown";
 import { useEvent, useLlmStream } from "../../shared/ipc";
 import { extractCitations, ms, usd } from "../../shared/format";
-import { copyText, typeAnswerText } from "../../shared/live-actions";
+import { copyText, setPeek, typeAnswerText } from "../../shared/live-actions";
 import { useShallow } from "zustand/react/shallow";
 import { useLive } from "../../shared/stores/live";
 
@@ -31,12 +31,21 @@ const navBtn =
   "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
 
 /** Answers are glanceable, not documents.  Clip what is rendered (per-preset `cap`) and keep the rest copyable. */
-export default function AnswerStreamCard({ cap = 2600 }: { cap?: number }) {
-  const { answer, handleId, lastSpan, past, view } = useLive(
-    useShallow((s) => ({ answer: s.answer, handleId: s.handleId, lastSpan: s.lastSpan, past: s.past, view: s.view })),
+export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap?: number; holdPeek?: boolean }) {
+  const { answer, handleId, lastSpan, past, view, panicHidden } = useLive(
+    useShallow((s) => ({
+      answer: s.answer,
+      handleId: s.handleId,
+      lastSpan: s.lastSpan,
+      past: s.past,
+      view: s.view,
+      // Panic-hide lives on stealth, not on the live `status` object.
+      panicHidden: s.stealth?.panic_hidden ?? false,
+    })),
   );
   const s = useLlmStream(handleId);
   const [copied, setCopied] = useState(false);
+  const [typing, setTyping] = useState(false);
   // Char offset of an aborted type run for the answer text it belongs to, so
   // pressing V again resumes where the caret stopped instead of retyping.
   const resumeRef = useRef<{ text: string; chars: number }>({ text: "", chars: 0 });
@@ -50,6 +59,22 @@ export default function AnswerStreamCard({ cap = 2600 }: { cap?: number }) {
 
   const old = view !== null ? past[view] : null;
   const full = old ? old.text : s.text;
+
+  // peekOnly presets hide the HUD after 8s (peek.rs IDLE_HIDE_MS). Re-arm while the answer is
+  // live or being typed, and release when it is done. Skipped while panic-hidden: peeking
+  // would resurrect a HUD the operator just panic-hid.
+  useEffect(() => {
+    if (!holdPeek || !answer || old || s.error) return;
+    if (panicHidden) return;
+    const live = !s.done || typing;
+    if (!live) {
+      void setPeek(false);
+      return;
+    }
+    void setPeek(true);
+    const id = setInterval(() => void setPeek(true), 4000);
+    return () => clearInterval(id);
+  }, [holdPeek, answer, old, s.error, s.done, typing, panicHidden]);
 
   const doCopy = async () => {
     if (!full) return;
@@ -77,13 +102,19 @@ export default function AnswerStreamCard({ cap = 2600 }: { cap?: number }) {
       console.warn("answer still streaming");
       return;
     }
-    if (resumeRef.current.text !== full) resumeRef.current = { text: full, chars: 0 };
+    // Type exactly what is on screen: the display is capped per preset and the
+    // operator cannot proofread what they cannot see.
+    const target = full.length > cap ? full.slice(0, cap) : full;
+    if (resumeRef.current.text !== target) resumeRef.current = { text: target, chars: 0 };
+    setTyping(true);
     try {
-      const report = await typeAnswerText(full, false, { resumeFrom: resumeRef.current.chars });
+      const report = await typeAnswerText(target, false, { resumeFrom: resumeRef.current.chars });
       resumeRef.current.chars = report.aborted ? report.chars : 0;
       if (report.aborted) console.warn("typing stopped:", report.reason);
     } catch (e) {
       console.warn("typing stopped:", e);
+    } finally {
+      setTyping(false);
     }
   };
 
