@@ -30,6 +30,9 @@ export const KEYS: [string, string][] = [
 const navBtn =
   "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
 
+/** How long a settled answer stays readable before the HUD releases. */
+const GRACE_MS = 30_000;
+
 /** Answers are glanceable, not documents.  Clip what is rendered (per-preset `cap`) and keep the rest copyable. */
 export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap?: number; holdPeek?: boolean }) {
   const { answer, handleId, lastSpan, past, view, panicHidden } = useLive(
@@ -46,6 +49,7 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
   const s = useLlmStream(handleId);
   const [copied, setCopied] = useState(false);
   const [typing, setTyping] = useState(false);
+  const [grace, setGrace] = useState(false);
   // Char offset of an aborted type run for the answer text it belongs to, so
   // pressing V again resumes where the caret stopped instead of retyping.
   const resumeRef = useRef<{ text: string; chars: number }>({ text: "", chars: 0 });
@@ -60,13 +64,25 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
   const old = view !== null ? past[view] : null;
   const full = old ? old.text : s.text;
 
-  // peekOnly presets hide the HUD after 8s (peek.rs IDLE_HIDE_MS). Re-arm while the answer is
-  // live or being typed, and release when it is done. Skipped while panic-hidden: peeking
-  // would resurrect a HUD the operator just panic-hid.
+  // Grace window after an answer settles, so a spoken answer stays readable while you say it.
+  // Keyed on `typing` too: a long type run that outlasts the window restarts it, so the HUD
+  // releases 30s after typing ends rather than the moment it ends.
   useEffect(() => {
-    if (!holdPeek || !answer || old || s.error) return;
+    if (!s.done || typing) {
+      setGrace(true);
+      return;
+    }
+    const id = setTimeout(() => setGrace(false), GRACE_MS);
+    return () => clearTimeout(id);
+  }, [s.done, typing]);
+
+  // peekOnly presets hide the HUD after 8s (peek.rs IDLE_HIDE_MS). Re-arm while the answer is
+  // live, being typed, or inside the grace window, and release when it settles. Skipped while
+  // panic-hidden: peeking would resurrect a HUD the operator just panic-hid.
+  useEffect(() => {
+    if (!holdPeek || !answer) return;
     if (panicHidden) return;
-    const live = !s.done || typing;
+    const live = !!old || grace || typing;
     if (!live) {
       void setPeek(false);
       return;
@@ -74,7 +90,7 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
     void setPeek(true);
     const id = setInterval(() => void setPeek(true), 4000);
     return () => clearInterval(id);
-  }, [holdPeek, answer, old, s.error, s.done, typing, panicHidden]);
+  }, [holdPeek, answer, old, grace, typing, panicHidden]);
 
   const doCopy = async () => {
     if (!full) return;
