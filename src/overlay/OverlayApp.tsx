@@ -3,12 +3,14 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { AlertTriangle } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api, useEvent } from "../shared/ipc";
-import { readSolve, SOLVE_PROMPT, triggerAnswer, writeSolve } from "../shared/live-actions";
+import { readSolve, setPeek, stylePrompt, triggerAnswer, writeSolve } from "../shared/live-actions";
 import { useLive } from "../shared/stores/live";
 import AnswerStreamCard, { KEYS } from "./components/AnswerStreamCard";
 import AskBar from "./components/AskBar";
 import ControlPill from "./components/ControlPill";
 import LiveTranscriptStrip from "./components/LiveTranscriptStrip";
+import { readStyle, writeStyle, type AnswerStyle, type Preset } from "./presets";
+import { usePreset } from "./usePreset";
 import { useSolve } from "./useSolve";
 
 export const HUD_WIDTH = 560;
@@ -52,12 +54,35 @@ export default function OverlayApp() {
   const [keys, setKeys] = useState(false);
   const [solve, setSolve] = useState(readSolve);
   const [notices, setNotices] = useState(true);
+  const [style, setStyle] = useState<AnswerStyle>(readStyle);
+  const [width, setWidth] = useState(HUD_WIDTH);
   const box = useRef<HTMLDivElement>(null);
 
-  const fire = useCallback((text: string) => {
-    void triggerAnswer("ocr_only", `${SOLVE_PROMPT}\n\nScreen text:\n${text.slice(0, 2500)}`);
+  // Preset owns width, opacity, dock and notices; style/solve stay local so the operator can override.
+  const onPresetApply = useCallback((p: Preset) => {
+    setWidth(p.width);
+    setNotices(p.notices);
+    setStyle(p.style);
+    setSolve(p.solve);
+    writeSolve(p.solve);
+    writeStyle(p.style);
   }, []);
-  const { observe } = useSolve({ enabled: solve, onFire: fire });
+  const { preset, choose, observe, locked } = usePreset(onPresetApply);
+
+  // Show the HUD only for the duration of an answer when the preset says so.
+  // setPeek(true) arms the backend idle timer (8s), which hides it again — see win32/peek.rs.
+  const peekIfNeeded = useCallback(() => {
+    if (preset.peekOnly) void setPeek(true);
+  }, [preset.peekOnly]);
+
+  const fire = useCallback(
+    (text: string) => {
+      peekIfNeeded();
+      void triggerAnswer("ocr_only", stylePrompt(style, text.slice(0, preset.maxChars)));
+    },
+    [peekIfNeeded, style, preset.maxChars],
+  );
+  const { observe: observeSolve } = useSolve({ enabled: solve, onFire: fire });
 
   const toggleSolve = useCallback(() => {
     setSolve((v) => {
@@ -67,12 +92,21 @@ export default function OverlayApp() {
     });
   }, []);
 
+  const cycleStyle = useCallback(() => {
+    setStyle((s) => {
+      const order: AnswerStyle[] = ["spoken", "code", "typed", "prose"];
+      const next = order[(order.indexOf(s) + 1) % order.length];
+      writeStyle(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     api.overlayStatus().then((s) => {
       setStealth(s.stealth);
       setStatus(s.live);
       setHook(s.hook);
-    });
+    }).catch(() => {});
   }, [setStealth, setStatus, setHook]);
 
   // The injector sweeps every ~3 s on a worker thread; polling here keeps the pill honest without
@@ -94,12 +128,12 @@ export default function OverlayApp() {
       const h = Math.ceil(el.getBoundingClientRect().height);
       if (Math.abs(h - last) > 1) {
         last = h;
-        void win.setSize(new LogicalSize(HUD_WIDTH, Math.max(h, 52)));
+        void win.setSize(new LogicalSize(width, Math.max(h, 52)));
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [width]);
 
   const openAsk = () => {
     setAsk(true);
@@ -113,8 +147,12 @@ export default function OverlayApp() {
   useEvent("screen:context", (ctx) => {
     setScreen(ctx);
     observe(ctx);
+    observeSolve(ctx);
   });
-  useEvent("answer:start", (a) => startAnswer(a, a.handle_id));
+  useEvent("answer:start", (a) => {
+    peekIfNeeded();
+    startAnswer(a, a.handle_id);
+  });
   useEvent("telemetry:span", setSpan);
   useEvent("hud:command", (cmd) => {
     switch (cmd) {
@@ -152,6 +190,10 @@ export default function OverlayApp() {
         onSolve={toggleSolve}
         notices={notices}
         onNotices={() => setNotices((n) => !n)}
+        presetLabel={`${preset.label}${locked ? " (pinned)" : ""}`}
+        onPreset={choose}
+        style={style}
+        onStyle={cycleStyle}
       />
       {panel && (
         <div className="hud-surface w-full overflow-hidden rounded-[18px]" style={{ contain: "content" }}>
@@ -166,7 +208,7 @@ export default function OverlayApp() {
               ))}
             </div>
           )}
-          <AnswerStreamCard />
+          <AnswerStreamCard cap={preset.maxChars} />
           <AskBar onDone={() => !hasAnswer && setAsk(false)} />
           {notices && <Notices />}
         </div>

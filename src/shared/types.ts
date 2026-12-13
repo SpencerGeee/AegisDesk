@@ -111,6 +111,7 @@ export interface RagEvalReport { queries: number; scores: ModeScore[] }
 export interface SessionRow { id: string; project_id: string | null; mode: string; stt_backend: string; llm_model: string; started_at: number; ended_at: number | null }
 
 export interface ZenModel { id: string; name: string; free: boolean }
+export interface FreeLlmModel { id: string }
 export interface GithubStatus { login: string | null; client_id_set: boolean }
 export interface DeviceCode { device_code: string; user_code: string; verification_uri: string; interval: number; expires_in: number }
 export interface GhRepo { full_name: string; default_branch: string; private: boolean; description: string | null; pushed_at: string | null }

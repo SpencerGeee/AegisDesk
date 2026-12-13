@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api } from "../../shared/ipc";
+import { PRESETS, type AnswerStyle } from "../presets";
 import { setPeek } from "../../shared/live-actions";
 import { useLive } from "../../shared/stores/live";
 
@@ -79,6 +80,10 @@ export default function ControlPill({
   onSolve,
   notices,
   onNotices,
+  presetLabel,
+  onPreset,
+  style,
+  onStyle,
 }: {
   onAsk: () => void;
   onKeys: () => void;
@@ -86,6 +91,10 @@ export default function ControlPill({
   onSolve: () => void;
   notices: boolean;
   onNotices: () => void;
+  presetLabel: string;
+  onPreset: (id: string) => void;
+  style: AnswerStyle;
+  onStyle: () => void;
 }) {
   const { stealth, status, hook } = useLive(useShallow((s) => ({ stealth: s.stealth, status: s.status, hook: s.hook })));
   const [menu, setMenu] = useState(false);
@@ -186,6 +195,21 @@ export default function ControlPill({
           {!locked && <Item icon={<Lock size={13} />} label="Re-lock capture exclusion" onClick={run(() => api.setStealth({ panicHide: false }))} />}
           <Item icon={<Keyboard size={13} />} label="Shortcuts" onClick={run(onKeys)} />
           <Item icon={<RotateCcw size={13} />} label="Reset conversation" kbd="Ctrl ⇧ R" onClick={run(() => api.resetSession())} />
+          <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] uppercase tracking-wide text-zinc-50/40">Platform</div>
+          <div className="flex flex-wrap gap-1 px-2 pb-1.5">
+            {PRESETS.map((p) => (
+              <button
+                key={p.id}
+                onClick={run(() => onPreset(p.id))}
+                className={`rounded-full border px-2 py-0.5 text-[10.5px] ${
+                  presetLabel.startsWith(p.label) ? "border-accent/40 bg-accent/15 text-accent" : "border-white/10 text-zinc-50/60 hover:bg-white/[0.07]"
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <Item icon={<Wand2 size={13} />} label={`Answer style: ${style}`} onClick={run(onStyle)} />
           <label className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-zinc-50/80">
             <span className="flex-1">Opacity</span>
             <input

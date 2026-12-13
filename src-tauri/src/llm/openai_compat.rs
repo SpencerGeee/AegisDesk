@@ -38,6 +38,11 @@ impl LLMProvider for OpenAiCompat {
     }
     fn supports_vision(&self, model: &str) -> bool {
         let m = model.to_lowercase();
+        // FreeLLMAPI-style router aliases: the gateway itself restricts image requests to vision
+        // models (422 if none are ready), so claiming vision here just lets it try and fail over.
+        if m == "auto" || m.starts_with("auto:") {
+            return true;
+        }
         ["gpt-4o", "gpt-4.1", "gpt-5", "vision", "llava", "gemini", "claude", "qwen2.5-vl", "o3", "o4", "-vl", "deepseek-v4", "mimo", "hy4"].iter().any(|k| m.contains(k))
     }
     fn supports_prompt_caching(&self, _model: &str) -> bool {

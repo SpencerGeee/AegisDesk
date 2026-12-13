@@ -7,6 +7,7 @@ import { Badge, Button, ConfirmButton, Field, inputCls, Panel } from "./ui";
 
 const KEYS: { id: string; label: string; role: string }[] = [
   { id: "opencode_zen", label: "OpenCode Zen", role: "LLM · free models (opencode.ai/auth)" },
+  { id: "freellmapi", label: "FreeLLMAPI", role: "LLM · local router unified key (127.0.0.1:3001)" },
   { id: "gemini", label: "Google Gemini", role: "LLM" },
   { id: "anthropic", label: "Anthropic", role: "LLM" },
   { id: "openai", label: "OpenAI", role: "LLM" },
@@ -28,6 +29,7 @@ export default function ProviderSettingsVault() {
   const [msg, setMsg] = useState<Record<string, Msg>>({});
   const [saved, setSaved] = useState(false);
   const [zen, setZen] = useState<ZenModel[]>([]);
+  const [freeModels, setFreeModels] = useState<string[]>([]);
   const dirty = !!settings && JSON.stringify(settings) !== savedJson;
 
   const refresh = async () => {
@@ -40,6 +42,7 @@ export default function ProviderSettingsVault() {
   useEffect(() => {
     void refresh();
     api.zenModels().then(setZen, () => {}); // offline: the field stays free text
+    api.freellmapiModels().then((ms) => setFreeModels(ms.map((m) => m.id)), () => {}); // local router down / no key: free text
   }, []);
 
   const note = (k: string, m: Msg | null) => setMsg((all) => {
@@ -54,6 +57,7 @@ export default function ProviderSettingsVault() {
       setDrafts((d) => ({ ...d, [id]: "" }));
       note(id, null);
       setVault(await api.vaultStatus());
+      if (id === "freellmapi") api.freellmapiModels().then((ms) => setFreeModels(ms.map((m) => m.id)), () => {});
     } catch (e) {
       note(id, { tone: "err", text: errText(e) });
     }
@@ -197,7 +201,7 @@ export default function ProviderSettingsVault() {
                     <div className="mt-3 grid grid-cols-[1fr_1.4fr] gap-2 pl-9">
                       <input
                         aria-label={`${p.label} model`}
-                        list={p.base_url.includes("opencode.ai") ? "zen-models" : undefined}
+                        list={p.base_url.includes("opencode.ai") ? "zen-models" : p.credential_id === "freellmapi" ? "freellmapi-models" : undefined}
                         className={`${inputCls} font-mono !text-[12px]`}
                         value={p.model}
                         onChange={(e) => updateProvider(i, { model: e.target.value })}
@@ -219,6 +223,22 @@ export default function ProviderSettingsVault() {
                 <option key={m.id} value={m.id}>{`${m.name}${m.free ? " · free" : ""}`}</option>
               ))}
             </datalist>
+            <datalist id="freellmapi-models">
+              {freeModels.map((id) => (
+                <option key={id} value={id} />
+              ))}
+            </datalist>
+            <p className="mt-3 text-[12px] leading-relaxed text-mute">
+              <span className="font-medium text-zinc-300">FreeLLMAPI</span> runs locally (desktop app or Docker from{" "}
+              <code className="rounded-[5px] bg-black/40 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-200">github.com/tashfeenahmed/freellmapi</code>
+              ), pooling free provider tiers behind one{" "}
+              <code className="rounded-[5px] bg-black/40 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-200">http://127.0.0.1:3001/v1</code>{" "}
+              endpoint. Start it, add your free provider keys on its Keys page, paste its unified{" "}
+              <code className="rounded-[5px] bg-black/40 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-200">freellmapi-…</code>{" "}
+              key above, then enable a FreeLLMAPI row and move it up the chain. The model field lists ready
+              flash/coder models live from your router; <code className="rounded-[5px] bg-black/40 px-1.5 py-0.5 font-mono text-[11.5px] text-zinc-200">auto:fast</code>{" "}
+              lets the router pick the fastest ready model per request.
+            </p>
           </Panel>
           <Panel title="Live walkthrough" description="Speech, screen context and HUD behaviour for the overlay." actions={saveBtn}>
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">

@@ -1,0 +1,94 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow, LogicalPosition } from "@tauri-apps/api/window";
+import { api } from "../shared/ipc";
+import { byId, pickPreset, readPresetId, writePresetId, type Preset } from "./presets";
+import { screenText } from "./useSolve";
+
+/** Leave room for a taskbar without measuring it. */
+const EDGE = 8;
+
+async function dock(preset: Preset): Promise<void> {
+  const win = getCurrentWindow();
+  const screen = window.screen;
+  for (const delay of [80, 320]) {
+    await new Promise((r) => setTimeout(r, delay));
+    try {
+      // outerSize() is physical px; window.screen / LogicalPosition are logical — convert or the
+      // HUD lands off-centre (and partly off-screen) on any scaled display.
+      const scale = await win.scaleFactor();
+      const size = await win.outerSize();
+      const w = size.width / scale;
+      const h = size.height / scale;
+      const x =
+        preset.dock === "bottom-right"
+          ? Math.max(0, screen.availWidth - w - 24)
+          : Math.round((screen.availWidth - w) / 2);
+      const y = preset.dock === "top-center" ? 12 : Math.max(0, screen.availHeight - h - EDGE);
+      await win.setPosition(new LogicalPosition(Math.round(x), Math.round(y)));
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
+ * Apply a preset: width, opacity, dock position, notices.  Answer style and solve are returned so
+ * the caller owns those toggles.  `locked` stops auto-detection from fighting a manual choice.
+ */
+export function usePreset(onApply: (p: Preset) => void) {
+  const [preset, setPreset] = useState<Preset>(() => byId(readPresetId()));
+  const [locked, setLocked] = useState(() => readPresetId() !== "default");
+  const lastId = useRef(preset.id);
+  // Keep the callback in a ref so an inline onApply from the caller doesn't rebuild apply/observe
+  // (and re-fire the mount effect) on every render.
+  const onApplyRef = useRef(onApply);
+  onApplyRef.current = onApply;
+
+  const apply = useCallback(async (p: Preset) => {
+    lastId.current = p.id;
+    setPreset(p);
+    onApplyRef.current(p);
+    try {
+      await api.setStealth({ opacity: p.opacity });
+    } catch {
+      /* stealth command unavailable */
+    }
+    void dock(p);
+  }, []);
+
+  /** Manual pick from the menu; also pins the choice. */
+  const choose = useCallback(
+    (id: string) => {
+      writePresetId(id);
+      setLocked(id !== "default");
+      void apply(byId(id));
+    },
+    [apply],
+  );
+
+  /** Feed the foreground title / screen text; switches only when the platform changes. */
+  const observe = useCallback(
+    (payload: unknown) => {
+      if (locked) return;
+      // The window title (browser tab) names the platform; OCR text may not mention it at all.
+      // screenText() returns the OCR `text` field first, so check window_title explicitly.
+      const title =
+        payload && typeof payload === "object" && typeof (payload as { window_title?: unknown }).window_title === "string"
+          ? ((payload as { window_title: string }).window_title + " " + screenText(payload)).slice(0, 400)
+          : screenText(payload).slice(0, 400);
+      if (!title) return;
+      const next = pickPreset(title);
+      if (next.id === lastId.current) return;
+      void apply(next);
+    },
+    [apply, locked],
+  );
+
+  // First application on mount so the dock position is right before anything is shown.
+  useEffect(() => {
+    void apply(preset);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return { preset, choose, observe, locked };
+}

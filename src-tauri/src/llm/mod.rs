@@ -214,6 +214,31 @@ pub struct ProviderConfig {
 
 pub const ZEN_BASE: &str = "https://opencode.ai/zen/v1";
 
+pub const FREELLMAPI_BASE: &str = "http://127.0.0.1:3001/v1";
+
+/// FreeLLMAPI (https://github.com/tashfeenahmed/freellmapi): a *local* OpenAI-compatible router the
+/// user runs themselves (desktop app / Docker, default port 3001) pooling free tiers behind one
+/// unified `freellmapi-…` key. Ships disabled: with no local server a request would just burn
+/// retries before failover lands on a real provider — the user enables it after pasting the key.
+/// Pinned ids are FreeLLMAPI routing strings, not upstream ids: `auto:fast` lets its router pick the
+/// fastest ready model, `gemini-2.5-flash` / `qwen3-coder-free` are documented pinned families.
+/// Any other ready id from its live `/models` list can be typed into the model field in Settings.
+pub fn freellmapi_providers() -> Vec<ProviderConfig> {
+    let p = |label: &str, model: &str| ProviderConfig {
+        label: label.into(),
+        kind: ProviderKind::OpenaiCompat,
+        base_url: FREELLMAPI_BASE.into(),
+        model: model.into(),
+        credential_id: Some("freellmapi".into()),
+        enabled: false,
+    };
+    vec![
+        p("FreeLLMAPI · auto:fast", "auto:fast"),
+        p("FreeLLMAPI · Gemini 2.5 Flash", "gemini-2.5-flash"),
+        p("FreeLLMAPI · Qwen3 Coder", "qwen3-coder-free"),
+    ]
+}
+
 /// OpenCode Zen: OpenAI-compatible gateway with free models (list changes; Settings fetches it live).
 pub fn zen() -> ProviderConfig {
     ProviderConfig {
@@ -256,14 +281,17 @@ pub fn default_providers() -> Vec<ProviderConfig> {
         credential_id: cred.map(Into::into),
         enabled,
     };
-    vec![
+    let mut chain = vec![
         zen(),
         p("Gemini", ProviderKind::Gemini, "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", Some("gemini"), true),
         p("Anthropic", ProviderKind::Anthropic, "https://api.anthropic.com/v1", "claude-haiku-5-5", Some("anthropic"), true),
         p("OpenAI", ProviderKind::OpenaiCompat, "https://api.openai.com/v1", "gpt-4o-mini", Some("openai"), true),
         p("OpenRouter", ProviderKind::OpenaiCompat, "https://openrouter.ai/api/v1", "openai/gpt-4o-mini", Some("openrouter"), true),
         p("Ollama (local)", ProviderKind::OpenaiCompat, "http://127.0.0.1:11434/v1", "llama3.1:8b", None, true),
-    ]
+    ];
+    // FreeLLMAPI entries sit disabled at the tail (after Ollama): enable + key them in Settings to use.
+    chain.extend(freellmapi_providers());
+    chain
 }
 
 async fn build_provider(cfg: &ProviderConfig, auth: &dyn AuthCredentialProvider) -> anyhow::Result<Arc<dyn LLMProvider>> {
@@ -389,7 +417,11 @@ pub async fn complete_typed<T: for<'de> Deserialize<'de>>(chain: &[ProviderConfi
 /// Rough USD per 1M tokens (input, cached input, output). ponytail: static table; move to settings if prices churn.
 pub fn estimate_cost(model: &str, input: u32, cached: u32, output: u32) -> f64 {
     let m = model.to_lowercase();
-    let (i, c, o) = if m.contains("flash") {
+    // Free-router aliases (`auto`, `auto:fast`, …-free) cost nothing through the local gateway;
+    // without this check `auto:fast`/`…-flash-free` would be billed at Flash rates in telemetry.
+    let (i, c, o) = if m == "auto" || m.starts_with("auto:") || m.ends_with("-free") || m.contains(":free") {
+        (0.0, 0.0, 0.0)
+    } else if m.contains("flash") {
         (0.30, 0.075, 2.50)
     } else if m.contains("gemini") {
         (1.25, 0.31, 10.0)

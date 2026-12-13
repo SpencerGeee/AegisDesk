@@ -1,7 +1,7 @@
 # state.md — AegisDesk
 
 ## Current Goal
-No task in flight. `main` @ b12ed5b has v2 pass + stealth hardening (PR #1) + capture hook (PR #2).
+No task in flight. `main` has v2 pass + stealth hardening (PR #1) + capture hook (PR #2) + HUD presets + FreeLLMAPI provider (2026-12-13, unpushed until this commit lands).
 
 ## Decisions (durable)
 - Windows-only target. macOS port ON HOLD until user approves Windows build.
@@ -18,11 +18,14 @@ No task in flight. `main` @ b12ed5b has v2 pass + stealth hardening (PR #1) + ca
 - Startup `capture::reset_previous` opens (never creates) a crash-left page, finishes a stale seqlock cycle, clears `enabled` + geometry.
 - Scope: matches Cluely shipped behaviour; no proctoring/detection evasion.
 - User rule: no subagents.
+- HUD presets (`src/overlay/presets.ts` + `usePreset.ts`): per-platform posture (width/opacity/dock/peekOnly/notices/style/maxChars/solve). Auto-detect from foreground `window_title` + OCR text unless user pins one in the pill menu (pin persisted in localStorage `aegis.preset`). Dock uses logical coords — convert `outerSize()` (physical) by `scaleFactor()`. Peek-only presets call `overlay_peek(true)` on solve-fire/answer-start; backend 8s idle timer hides again.
+- Answer styles (`live-actions.ts`): `spoken|code|typed|prose` prompts per preset; operator can cycle style in the pill. `typeAnswerText` (Ctrl+Shift+V) lives there too — do not replace that file wholesale.
+- FreeLLMAPI (github.com/tashfeenahmed/freellmapi): local OpenAI-compat router at `127.0.0.1:3001/v1`, unified `freellmapi-…` key in CredMan as credential id `freellmapi`. Three chain rows ship DISABLED (providers_rev 2 migration appends them): `auto:fast`, pinned `gemini-2.5-flash`, pinned `qwen3-coder-free`. Disabled by default so a missing local server costs no retry latency per answer. `freellmapi_models` cmd lists ready flash/coder/DeepSeek/`auto` ids live from the router for the Settings model-field datalist. `auto:*`/`-free` models estimate $0 cost; `auto` aliases pass the vision gate (gateway restricts images to vision models itself).
 
 ## Plan Status
-- Done: full PRD build, premium design pass, v2 pass (Builder .manage, project dedupe, Zen, end-of-turn auto-answer, ControlPill HUD, GitHub device flow + clone), stealth hardening, capture hook.
-- Verified 2026-12-07: `cargo check --tests`, `cargo clippy -D warnings`, `cargo test` (37) green.
-- NEXT: user retest of installer built from current `main`.
+- Done: full PRD build, premium design pass, v2 pass (Builder .manage, project dedupe, Zen, end-of-turn auto-answer, ControlPill HUD, GitHub device flow + clone), stealth hardening, capture hook, HUD platform presets (micro1/Zara, HackerRank/Andela, Codility, CodeSignal, CoderPad, TestDome, Acloe, Generic), FreeLLMAPI provider integration.
+- Verified 2026-12-13: `pnpm typecheck && pnpm test` (6) `&& pnpm build`, `cargo check --tests`, `cargo clippy -D warnings`, `cargo test` (75) green.
+- NEXT: user retest of installer built from current `main`; live-test FreeLLMAPI rows against a running local FreeLLMAPI server + unified key (Settings -> Test).
 
 ## Evidence
 - Repo: github.com/SpencerGeee/aegisdesk (private). PRs merged with merge commits.

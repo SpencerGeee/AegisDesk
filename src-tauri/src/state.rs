@@ -47,7 +47,7 @@ pub struct AppSettings {
     pub github_client_id: String,
 }
 
-pub const PROVIDERS_REV: u32 = 1;
+pub const PROVIDERS_REV: u32 = 2;
 
 fn yes() -> bool {
     true
@@ -105,11 +105,21 @@ impl AppState {
 
     pub async fn settings(&self) -> AppSettings {
         let mut s: AppSettings = self.db.call(|c| repo::get_setting::<AppSettings>(c, "app")).await.ok().flatten().unwrap_or_default();
-        if s.providers_rev < 1 {
+        let rev = s.providers_rev;
+        if rev < 1 {
             // rev 1: OpenCode Zen (free models) leads the chain.
             if !s.providers.iter().any(|p| p.credential_id.as_deref() == Some("opencode_zen")) {
                 s.providers.insert(0, llm::zen());
             }
+        }
+        if rev < 2 {
+            // rev 2: FreeLLMAPI local-router entries (disabled until the user pastes the unified key
+            // and starts the local server). Appended so an existing tuned chain keeps its order.
+            if !s.providers.iter().any(|p| p.credential_id.as_deref() == Some("freellmapi")) {
+                s.providers.extend(llm::freellmapi_providers());
+            }
+        }
+        if rev < PROVIDERS_REV {
             s.providers_rev = PROVIDERS_REV;
         }
         s

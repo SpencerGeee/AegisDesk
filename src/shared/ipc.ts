@@ -39,6 +39,7 @@ export const api = {
   setTyping: (on: boolean) => invoke<void>("overlay_set_typing", { on }),
   resetSession: () => invoke<void>("overlay_reset"),
   zenModels: () => invoke<T.ZenModel[]>("zen_models"),
+  freellmapiModels: () => invoke<T.FreeLlmModel[]>("freellmapi_models"),
   githubStatus: () => invoke<T.GithubStatus>("github_status"),
   githubDeviceStart: () => invoke<T.DeviceCode>("github_device_start"),
   githubDeviceWait: (code: T.DeviceCode) => invoke<string>("github_device_wait", { code }),

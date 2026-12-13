@@ -429,7 +429,62 @@ async fn zen_models() -> CmdResult<Vec<ZenModel>> {
     Ok(out)
 }
 
-pub const CREDENTIAL_IDS: &[&str] = &["opencode_zen", "github", "gemini", "anthropic", "openai", "openrouter", "deepgram", "groq", "tavily", "firecrawl"];
+#[derive(Serialize)]
+struct FreeLlmModel {
+    id: String,
+}
+
+/// Live FreeLLMAPI catalogue from the user's local router (`GET /v1/models?execution_status=ready`),
+/// narrowed to the fast/coding families worth pinning (flash, coder, DeepSeek, `auto` aliases).
+/// Errors when the local server is down or no unified key is stored — Settings just keeps free text.
+#[tauri::command]
+async fn freellmapi_models(state: State<'_, AppState>) -> CmdResult<Vec<FreeLlmModel>> {
+    use llm::AuthCredentialProvider;
+    let cred = state.auth.resolve("freellmapi").await.map_err(err)?;
+    let key = cred.secret().ok_or_else(|| "no FreeLLMAPI unified key stored".to_string())?;
+    let url = format!("{}/models?execution_status=ready", llm::FREELLMAPI_BASE);
+    let v: serde_json::Value = async {
+        anyhow::Ok(
+            llm::http_client()
+                .get(&url)
+                .bearer_auth(key)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?,
+        )
+    }
+    .await
+    .map_err(|e: anyhow::Error| e.to_string())?;
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .filter(|id| {
+            let m = id.to_lowercase();
+            m == "auto"
+                || m.starts_with("auto:")
+                || m.contains("flash")
+                || m.contains("coder")
+                || m.contains("deepseek")
+                || m.contains("codestral")
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    // Router aliases + flash/coder first; the rest stays reachable by typing the id.
+    ids.sort_by_key(|id| {
+        let m = id.to_lowercase();
+        !(m == "auto" || m.starts_with("auto:") || m.contains("flash") || m.contains("coder"))
+    });
+    ids.truncate(200);
+    Ok(ids.into_iter().map(|id| FreeLlmModel { id }).collect())
+}
+
+pub const CREDENTIAL_IDS: &[&str] = &["opencode_zen", "freellmapi", "github", "gemini", "anthropic", "openai", "openrouter", "deepgram", "groq", "tavily", "firecrawl"];
 
 #[tauri::command]
 async fn vault_save_api_key(state: State<'_, AppState>, provider_id: String, secret: String) -> CmdResult<serde_json::Value> {
@@ -701,6 +756,7 @@ pub fn run() {
             stealth::typing::stealth_type_status,
             stealth::typing::stealth_set_composite,
             zen_models,
+            freellmapi_models,
             github_status,
             github_device_start,
             github_device_wait,

@@ -30,10 +30,8 @@ export const KEYS: [string, string][] = [
 const navBtn =
   "grid size-5 place-items-center rounded-full text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent";
 
-/** Answers are glanceable, not documents.  Clip what is rendered and keep the rest copyable. */
-const CLAMP = 2600;
-
-export default function AnswerStreamCard() {
+/** Answers are glanceable, not documents.  Clip what is rendered (per-preset `cap`) and keep the rest copyable. */
+export default function AnswerStreamCard({ cap = 2600 }: { cap?: number }) {
   const { answer, handleId, lastSpan, past, view } = useLive(
     useShallow((s) => ({ answer: s.answer, handleId: s.handleId, lastSpan: s.lastSpan, past: s.past, view: s.view })),
   );
@@ -107,7 +105,7 @@ export default function AnswerStreamCard() {
   const pos = view ?? liveSlot;
   const total = Math.max(liveSlot + (answer ? 1 : 0), past.length);
   const { step } = useLive.getState();
-  const shown = full.length > CLAMP ? `${full.slice(0, CLAMP)}…` : full;
+  const shown = full.length > cap ? `${full.slice(0, cap)}…` : full;
 
   return (
     <div className="flex flex-col px-3.5 py-2.5">
