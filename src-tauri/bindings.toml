@@ -1,0 +1,23 @@
+# Primary then ordered fallbacks. First free combination wins.
+# Parsed at compile time by win32::hotkeys_bindings (include_str!) and probed
+# against RegisterHotKey at session launch — a conflict is a registration
+# failure, never a guess. Dead actions land in the tray tooltip + status.
+[peek]
+primary = "Alt+`"
+fallbacks = ["Ctrl+Alt+`"]
+
+[copy]
+primary = "Ctrl+Shift+C"
+fallbacks = ["Ctrl+Alt+C"]
+
+[solve]
+primary = "Ctrl+Shift+A"
+fallbacks = ["Ctrl+Alt+A"]
+
+[notices]
+primary = "Ctrl+Shift+N"
+fallbacks = ["Ctrl+Alt+N"]
+
+[hide]
+primary = "Ctrl+Shift+H"
+fallbacks = ["Ctrl+Alt+H"]

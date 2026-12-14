@@ -10,3 +10,9 @@ src-tauri/gen/
 capture-hook/build/
 bench/verify/*.csv
 bench/verify/capture-matrix.txt
+proctor/.tmp/
+proctor/.profile/
+proctor/report-*.json
+proctor/latest.json
+proctor/HANDOFF.md
+aegisdesk-dev.cer

@@ -124,24 +124,42 @@ export const PRESETS: Preset[] = [
     maxChars: 1600,
     solve: false,
   },
+  // Generic now uses code posture: narrow, low, translucent, momentary, quiet.
   {
     id: "default",
     label: "Generic",
     match: /.*/,
-    width: 540,
-    opacity: 0.84,
-    dock: "top-center",
+    width: 460,
+    opacity: 0.74,
+    dock: "bottom-right",
     peekOnly: true,
-    notices: true,
+    notices: false,
     style: "prose",
-    maxChars: 1800,
+    maxChars: 900,
     solve: false,
   },
 ];
 
-export function pickPreset(needle: string): Preset {
-  const hit = PRESETS.find((p) => p.id !== "default" && p.match.test(needle));
-  return hit ?? PRESETS[PRESETS.length - 1];
+/** Weighted: a window-title hit beats a URL hit beats an OCR hit. */
+export function scorePreset(p: Preset, hits: { title: string; url: string; ocr: string }): number {
+  if (p.id === "default") return 0;
+  return (p.match.test(hits.title) ? 3 : 0) + (p.match.test(hits.url) ? 2 : 0) + (p.match.test(hits.ocr) ? 1 : 0);
+}
+
+/**
+ * Needs >= 2 points, so a stray mention in OCR alone cannot flip posture.
+ * `needle` is the window title, `url` the browser URL when known, `ocr` the
+ * screen text. Omitting `ocr` falls back to scoring `needle` as OCR too
+ * (legacy callers that pass one combined string).
+ */
+export function pickPreset(needle: string, url = "", ocr?: string): Preset {
+  const hits = { title: needle, url, ocr: ocr ?? needle };
+  let best = PRESETS[PRESETS.length - 1], bestScore = 1;
+  for (const p of PRESETS) {
+    const s = scorePreset(p, hits);
+    if (s > bestScore) { best = p; bestScore = s; }
+  }
+  return best;
 }
 
 export function byId(id: string): Preset {

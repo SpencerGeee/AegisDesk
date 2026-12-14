@@ -75,19 +75,56 @@ fn bind(app: &AppHandle, key: &str, action: Action) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Action name in `bindings.toml` for the actions that table overrides.
+/// Everything else keeps its built-in primary/fallback list.
+fn table_action(a: Action) -> Option<&'static str> {
+    match a {
+        Action::Peek => Some("peek"),
+        Action::PanicHide => Some("hide"),
+        Action::Hud("copy_answer") => Some("copy"),
+        Action::Hud("toggle_solve") => Some("solve"),
+        Action::Hud("toggle_notices") => Some("notices"),
+        _ => None,
+    }
+}
+
+/// Candidate combos for one action, in probe order: the `bindings.toml`
+/// entry when one exists, else the built-in primary plus its fallback.
+fn candidates(a: Action, k: &str, table: &std::collections::HashMap<String, crate::win32::hotkeys_bindings::BindingDef>) -> Vec<String> {
+    if let Some(name) = table_action(a) {
+        if let Some(def) = table.get(name) {
+            return def.candidates();
+        }
+    }
+    let mut v = vec![k.to_string()];
+    if let Some((_, alt)) = FALLBACKS.iter().find(|(primary, _)| *primary == k) {
+        v.push(alt.to_string());
+    }
+    v
+}
+
 pub fn register(app: &AppHandle) -> Vec<String> {
     peek::init(app.clone());
+    let table = crate::win32::hotkeys_bindings::builtin_table();
     let mut errors = Vec::new();
     for (k, a) in BINDINGS {
-        if let Err(e) = bind(app, k, *a) {
-            let alt = FALLBACKS.iter().find(|(primary, _)| primary == k).map(|(_, alt)| *alt);
-            match alt {
-                Some(alt) => match bind(app, alt, *a) {
-                    Ok(()) => tracing::warn!("{k} taken ({e}); bound fallback {alt}"),
-                    Err(e2) => errors.push(format!("{k}: {e} / fallback {alt}: {e2}")),
-                },
-                None => errors.push(format!("{k}: {e}")),
+        // Conflict-probed: a combo only counts when RegisterHotKey accepts it.
+        let mut bound = false;
+        let mut last_err = String::new();
+        for cand in candidates(*a, k, &table) {
+            match bind(app, &cand, *a) {
+                Ok(()) => {
+                    if cand != *k {
+                        tracing::warn!("{k} taken; bound fallback {cand}");
+                    }
+                    bound = true;
+                    break;
+                }
+                Err(e) => last_err = format!("{cand}: {e}"),
             }
+        }
+        if !bound {
+            errors.push(last_err);
         }
     }
     errors

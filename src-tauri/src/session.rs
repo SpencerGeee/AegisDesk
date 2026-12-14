@@ -127,6 +127,16 @@ async fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
     Ok(locked || reconciled)
 }
 
+/// `--require-green` (set by `main.rs` as `AEGISDESK_REQUIRE_GREEN=1`): refuse the first show
+/// unless every tracked top-level window is OS-verified excluded from capture.
+fn require_green() -> bool {
+    std::env::var("AEGISDESK_REQUIRE_GREEN").map(|v| v == "1").unwrap_or(false)
+}
+
+fn tracked_hwnds() -> Vec<windows::Win32::Foundation::HWND> {
+    stealth::tracked_hwnds().iter().map(|&r| stealth::hwnd(r)).collect()
+}
+
 /// Publish the overlay's physical screen rect and opacity to the capture-hook shared page.  Called
 /// on every move/resize/DPI change and after visibility toggles; a no-op before `install_stealth`
 /// has recorded the HWND.
@@ -243,7 +253,14 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     } else {
         None
     };
-    if locked || !settings.safety_autohide {
+    // `--require-green` gate: refuse the first show unless the OS confirms every tracked
+    // top-level window is excluded. The session still runs (audio/STT), just unseen.
+    let green = !require_green() || crate::win32::affinity::verify_all(&tracked_hwnds());
+    if !green {
+        eprintln!("AEGISDESK_GATE=blocked");
+        tracing::error!("AEGISDESK_GATE=blocked: --require-green and capture exclusion is not verified");
+    }
+    if (locked || !settings.safety_autohide) && green {
         overlay.show()?;
     } else {
         // Nothing is on screen, so injected captures must not paint a hidden HUD.
@@ -255,6 +272,15 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     state.set_mode(if project_id.is_some() { Mode::ModeBBound } else { Mode::ModeBStandalone });
     bootstrap::keep_awake(true);
     let hotkey_errors = hotkeys::register(app);
+    // Dead bindings go on the tray tooltip so a collision is visible before an
+    // interview (the tray reappears on Restore), not discovered during one.
+    if !hotkey_errors.is_empty() {
+        tracing::warn!("unbound hotkeys: {:?}", hotkey_errors);
+        if let Some(t) = app.tray_by_id("main") {
+            let tip = format!("{} — hotkeys unavailable: {}", bootstrap::display_name(), hotkey_errors.join("; "));
+            let _ = t.set_tooltip(Some(tip));
+        }
+    }
     // Hide the tray only once hotkeys (including Ctrl+Shift+Q Restore) are armed.
     if let Some(t) = app.tray_by_id("main") {
         let _ = t.set_visible(false);
@@ -298,10 +324,36 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
                 if hidden {
                     continue;
                 }
-                let ok = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
-                if !ok && st.settings().await.safety_autohide {
+                // Fail-closed gate: verify first; only if verification fails, re-assert (via the
+                // tracked-window reconciler, which retries and prunes dead handles) and report
+                // every window that still refused. Windows that refused are degraded — hide
+                // rather than show an unexcluded HUD.
+                // HWND is not Send; move the raw handles and rebuild them on the blocking thread.
+                let tracked_raw = stealth::tracked_hwnds();
+                let (ok, bad) = tokio::task::spawn_blocking(move || {
+                    let tracked: Vec<windows::Win32::Foundation::HWND> =
+                        tracked_raw.iter().map(|&r| stealth::hwnd(r)).collect();
+                    if crate::win32::affinity::verify_all(&tracked) {
+                        (true, Vec::new())
+                    } else {
+                        stealth::assert_all();
+                        let bad: Vec<isize> = tracked
+                            .iter()
+                            .filter(|&&h| !crate::win32::affinity::is_excluded(h))
+                            .map(|h| h.0 as isize)
+                            .collect();
+                        (bad.is_empty(), bad)
+                    }
+                })
+                .await
+                .unwrap_or((false, Vec::new()));
+                if !bad.is_empty() {
                     if let Some(w) = app2.get_webview_window("overlay") {
                         let _ = w.hide();
+                    }
+                    let _ = app2.emit("stealth:degraded", bad);
+                    if st.settings().await.safety_autohide {
+                        update_stealth(&app2, |s| s.panic_hidden = true);
                     }
                 }
                 update_stealth(&app2, |s| {

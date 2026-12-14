@@ -93,13 +93,14 @@ export function usePreset(onApply: (p: Preset) => void) {
     (payload: unknown) => {
       if (locked) return;
       // The window title (browser tab) names the platform; OCR text may not mention it at all.
-      // screenText() returns the OCR `text` field first, so check window_title explicitly.
-      const title =
-        payload && typeof payload === "object" && typeof (payload as { window_title?: unknown }).window_title === "string"
-          ? ((payload as { window_title: string }).window_title + " " + screenText(payload)).slice(0, 400)
-          : screenText(payload).slice(0, 400);
-      if (!title) return;
-      const next = pickPreset(title);
+      // Score the channels separately (title 3 / url 2 / ocr 1, needs >= 2) so a stray
+      // platform name in OCR alone cannot flip the posture: it only ever scores 1.
+      const o = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+      const title = typeof o.window_title === "string" ? o.window_title.slice(0, 200) : "";
+      const url = typeof o.url === "string" ? o.url.slice(0, 400) : "";
+      const ocr = screenText(payload).slice(0, 400);
+      if (!title && !url && !ocr) return;
+      const next = pickPreset(title, url, ocr);
       if (next.id === lastId.current) return;
       void apply(next);
     },
