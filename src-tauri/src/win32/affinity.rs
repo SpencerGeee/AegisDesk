@@ -7,7 +7,7 @@
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, GetWindowRect, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    GetWindowDisplayAffinity, GetWindowRect, IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
 };
 
 /// True only when the OS confirms exclusion. Anything else is unsafe to show.
@@ -30,10 +30,26 @@ pub fn assert_all(hwnds: &[HWND]) -> Vec<isize> {
     bad
 }
 
-/// Gate for the watchdog: returns true when every window is still excluded.
-/// An empty list is NOT green — callers treat "nothing tracked" as unsafe.
+/// Show-time gate (`--require-green`): returns true when every tracked window is
+/// excluded. An empty list is NOT green — callers treat "nothing tracked" as unsafe.
+/// Correct at show time, when the window is visible by definition; the watchdog
+/// uses `verify_visible` instead (peek-only presets keep the HUD hidden most of
+/// the time, and a hidden window reads affinity 0x0 with no DWM surface).
 pub fn verify_all(hwnds: &[HWND]) -> bool {
     !hwnds.is_empty() && hwnds.iter().all(|&h| is_excluded(h))
+}
+
+/// A hidden window has no DWM surface and reads 0x0; its affinity is not
+/// meaningful until it is shown again.
+pub fn is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Watchdog gate. Peek-only presets keep the HUD down most of a session, so a
+/// hidden window must not read as degraded. True when nothing is visible.
+pub fn verify_visible(hwnds: &[HWND]) -> bool {
+    let shown: Vec<HWND> = hwnds.iter().copied().filter(|&h| is_visible(h)).collect();
+    shown.is_empty() || shown.iter().all(|&h| is_excluded(h))
 }
 
 pub fn rect_of(hwnd: HWND) -> Option<RECT> {
@@ -59,5 +75,13 @@ mod tests {
     #[test]
     fn rect_of_null_handle_is_none() {
         assert!(rect_of(HWND::default()).is_none());
+    }
+
+    #[test]
+    fn nothing_visible_is_not_degraded() {
+        assert!(verify_visible(&[]));
+        // A null handle is not a visible window, so it cannot be degraded either.
+        assert!(verify_visible(&[HWND::default()]));
+        assert!(!is_visible(HWND::default()));
     }
 }

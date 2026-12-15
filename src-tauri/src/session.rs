@@ -324,22 +324,28 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
                 if hidden {
                     continue;
                 }
-                // Fail-closed gate: verify first; only if verification fails, re-assert (via the
-                // tracked-window reconciler, which retries and prunes dead handles) and report
-                // every window that still refused. Windows that refused are degraded — hide
-                // rather than show an unexcluded HUD.
+                // Fail-closed gate (visible windows, see affinity::verify_visible): verify
+                // first; only if verification fails, re-assert (via the tracked-window
+                // reconciler, which retries and prunes dead handles) and report every
+                // visible window that still refused. Windows that refused are degraded —
+                // hide rather than show an unexcluded HUD. Hidden windows (peek-only
+                // presets keep the HUD down most of the time) read affinity 0x0 with no
+                // DWM surface and must not read as degraded — unlike --require-green,
+                // which gates the first show and stays on verify_all.
                 // HWND is not Send; move the raw handles and rebuild them on the blocking thread.
                 let tracked_raw = stealth::tracked_hwnds();
                 let (ok, bad) = tokio::task::spawn_blocking(move || {
                     let tracked: Vec<windows::Win32::Foundation::HWND> =
                         tracked_raw.iter().map(|&r| stealth::hwnd(r)).collect();
-                    if crate::win32::affinity::verify_all(&tracked) {
+                    if crate::win32::affinity::verify_visible(&tracked) {
                         (true, Vec::new())
                     } else {
                         stealth::assert_all();
                         let bad: Vec<isize> = tracked
                             .iter()
-                            .filter(|&&h| !crate::win32::affinity::is_excluded(h))
+                            .filter(|&&h| {
+                                crate::win32::affinity::is_visible(h) && !crate::win32::affinity::is_excluded(h)
+                            })
                             .map(|h| h.0 as isize)
                             .collect();
                         (bad.is_empty(), bad)
