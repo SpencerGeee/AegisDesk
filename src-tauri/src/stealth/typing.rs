@@ -119,7 +119,7 @@ pub async fn stealth_type(
         _ => None,
     };
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let joined = tauri::async_runtime::spawn_blocking(move || {
         // Never type into our own HUD: hand focus back to the editor first and
         // fail loudly if we cannot, rather than typing into whatever has focus.
         // Bounded poll: a slow foreground restore must not fail the run, and
@@ -159,8 +159,22 @@ pub async fn stealth_type(
         }
         typer::type_text_into(&cut, &st, target, resume_from.unwrap_or(0))
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    // Surface aborts/failures in the log: the frontend only console.warns them,
+    // which is invisible in the shipped app and made typer failures undebuggable.
+    match joined {
+        Ok(Ok(report)) => {
+            if report.aborted {
+                tracing::warn!("stealth_type aborted after {} chars: {:?}", report.chars, report.reason);
+            }
+            Ok(report)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("stealth_type failed: {e}");
+            Err(e)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tauri::command]

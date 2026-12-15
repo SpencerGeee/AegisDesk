@@ -73,12 +73,12 @@ impl LLMProvider for OpenAiCompat {
             }
             rb.send()
         };
-        let mut resp = send(&body).await?;
+        let mut resp = send_bounded(send(&body)).await?;
         if no_think && resp.status() == reqwest::StatusCode::BAD_REQUEST {
             if let Some(o) = body.as_object_mut() {
                 o.remove("reasoning_effort"); // model doesn't accept "none"
             }
-            resp = send(&body).await?;
+            resp = send_bounded(send(&body)).await?;
         }
         if !resp.status().is_success() {
             return Err(read_error("openai_compat", resp).await);

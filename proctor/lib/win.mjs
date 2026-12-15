@@ -46,7 +46,19 @@ export async function elevated(action, payload = {}, timeoutMs = 9000) {
   const id = `${Date.now()}-${process.pid}-${++rpcSeq}`;
   const tmp = `${REQ}.tmp-${process.pid}`;
   await writeFile(tmp, JSON.stringify({ id, action, ...payload }));
-  await rename(tmp, REQ);
+  // The daemon reads elev-req.json every 200 ms; rename can race its open handle.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, REQ);
+      break;
+    } catch (e) {
+      if ((e.code === 'EPERM' || e.code === 'EBUSY') && attempt < 25) {
+        await new Promise((r) => setTimeout(r, 200));
+        continue;
+      }
+      throw e;
+    }
+  }
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     try {

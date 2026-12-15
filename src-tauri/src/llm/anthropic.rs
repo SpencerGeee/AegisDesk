@@ -68,12 +68,12 @@ impl LLMProvider for Anthropic {
         let send = |b: &Value| {
             self.http.post(&url).header("x-api-key", self.key.as_str()).header("anthropic-version", "2023-06-01").json(b).send()
         };
-        let mut resp = send(&body).await?;
+        let mut resp = send_bounded(send(&body)).await?;
         if resp.status() == 400 && body.get("tools").is_some() {
             if let Some(o) = body.as_object_mut() {
                 o.remove("tools"); // web search not enabled for this org/model
             }
-            resp = send(&body).await?;
+            resp = send_bounded(send(&body)).await?;
         }
         if !resp.status().is_success() {
             return Err(read_error("anthropic", resp).await);

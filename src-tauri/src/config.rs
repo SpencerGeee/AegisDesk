@@ -56,9 +56,9 @@ pub struct TypingConfig {
 impl Default for TypingConfig {
     fn default() -> Self {
         Self {
-            wpm: 62.0,
+            wpm: 88.0,
             wpm_jitter: 0.12,
-            typo_rate: 0.022,
+            typo_rate: 0.03,
             typo_jitter: 0.5,
             pause_punct: true,
             autopair: true,

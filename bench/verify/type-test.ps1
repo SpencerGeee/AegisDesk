@@ -17,19 +17,36 @@ public static class W {
 }
 '@
 
-$p = Start-Process notepad -PassThru
-Start-Sleep -Milliseconds 900
-$h = $p.MainWindowHandle
-if ($h -eq [IntPtr]::Zero) { $h = [W]::FindWindow("Notepad", $null) }
+Start-Process notepad | Out-Null
+# Modern Notepad: the launcher stub exits immediately and the window lives in a
+# different process (single-instance activation), slow on cold start. Poll fresh
+# process enumerations for a real main window instead of trusting the launcher pid.
+$h = [IntPtr]::Zero
+$deadlineWin = (Get-Date).AddSeconds(20)
+while ((Get-Date) -lt $deadlineWin -and $h -eq [IntPtr]::Zero) {
+    $np = Get-Process notepad -ErrorAction SilentlyContinue |
+          Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+    if ($np) { $h = [IntPtr]$np.MainWindowHandle }
+    if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 250 }
+}
+if ($h -eq [IntPtr]::Zero) { throw "Notepad window never appeared" }
 [void][W]::SetForegroundWindow($h)
 
-$root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
 $cond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Document)
-$doc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-if (-not $doc) { throw "no Document element in Notepad" }
-$tp = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+# The window can exist before its UIA document/pattern (WinUI load lag): poll.
+$tp = $null
+$deadlineDoc = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadlineDoc -and -not $tp) {
+    try {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+        $doc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        if ($doc) { $tp = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern) }
+    } catch { $tp = $null }
+    if (-not $tp) { Start-Sleep -Milliseconds 300 }
+}
+if (-not $tp) { throw "no Document/TextPattern element in Notepad" }
 
 Write-Host "`nFocus is Notepad. Press the type hotkey (Ctrl+Shift+V; Ctrl+Alt+V only if Ctrl+Shift+V was already claimed)." -ForegroundColor Yellow
 Write-Host "The HUD's current answer must be the sample text. This script calls no AI and uses no quota: with quota exhausted, load an archived answer (prev/next in the HUD) and pass its exact folded text via -Expected instead." -ForegroundColor Gray
@@ -42,7 +59,9 @@ while ((Get-Date) -lt $deadline) {
     $now = $tp.DocumentRange.GetText(-1)
     if ($now.Length -gt 0 -and $now -eq $last) {
         $stable = [int]$stable + 1
-        if ($stable -ge 3) { break }
+        # 8x400ms > the typer's max inter-char pause (~2.1s think+punct+interval):
+        # a shorter window can declare "done" one char early, mid-pause.
+        if ($stable -ge 8) { break }
     } else { $stable = 0 }
     $last = $now
 }

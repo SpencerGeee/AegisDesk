@@ -310,6 +310,20 @@ async fn build_provider(cfg: &ProviderConfig, auth: &dyn AuthCredentialProvider)
     })
 }
 
+/// Bound on time-to-first-byte (response headers) for streaming sends. A provider that
+/// hangs before headers — queued upstream behind a rate limit, dead gateway — must fail
+/// over instead of stalling TTFT unbounded. Body streaming after headers is unaffected
+/// (a reqwest total timeout would cut long answers). Elapsed maps to a plain anyhow
+/// error, which `retryable()` treats as non-retryable: break to the next provider now.
+pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub async fn send_bounded(f: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>) -> anyhow::Result<reqwest::Response> {
+    match tokio::time::timeout(FIRST_BYTE_TIMEOUT, f).await {
+        Ok(r) => Ok(r?),
+        Err(_) => Err(anyhow::anyhow!("timed out waiting for first byte")),
+    }
+}
+
 fn retryable(e: &anyhow::Error) -> bool {
     match e.downcast_ref::<HttpError>() {
         Some(h) => matches!(h.status, 408 | 429 | 500 | 502 | 503 | 504 | 529),

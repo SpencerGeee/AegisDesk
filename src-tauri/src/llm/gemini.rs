@@ -56,12 +56,12 @@ impl LLMProvider for Gemini {
         }
         let url = format!("{}/models/{}:streamGenerateContent?alt=sse", self.base, req.model);
         let send = |b: &Value| self.http.post(&url).header("x-goog-api-key", self.key.as_str()).json(b).send();
-        let mut resp = send(&body).await?;
+        let mut resp = send_bounded(send(&body)).await?;
         if resp.status() == 400 && body.get("tools").is_some() {
             if let Some(o) = body.as_object_mut() {
                 o.remove("tools"); // model without search support: answer ungrounded
             }
-            resp = send(&body).await?;
+            resp = send_bounded(send(&body)).await?;
         }
         if !resp.status().is_success() {
             return Err(read_error("gemini", resp).await);

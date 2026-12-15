@@ -1161,6 +1161,7 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                     // current answer text to `stealth_type`, which restores
                     // this window before the first keystroke.
                     crate::stealth::focus::remember();
+                    tracing::info!("type_answer hotkey received");
                     let _ = app.emit("hud:command", "type_answer");
                 }
                 Hud(cmd) => {

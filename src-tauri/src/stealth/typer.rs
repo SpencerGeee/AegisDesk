@@ -28,7 +28,7 @@ use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -41,6 +41,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static ABORT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SENT: AtomicU32 = AtomicU32::new(0);
+
+/// Clears ACTIVE on drop — including panic unwinding through the typing thread,
+/// which otherwise wedges `is_active()` (and every later type attempt) forever.
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 pub fn abort() {
     ABORT.store(true, Ordering::SeqCst);
@@ -85,9 +94,9 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            wpm: 62.0,
+            wpm: 88.0,
             wpm_jitter: 0.12,
-            typo_rate: 0.022,
+            typo_rate: 0.03,
             typo_jitter: 0.5,
             pause_punct: true,
             autopair: true,   // correct for Monaco/CodeMirror
@@ -205,14 +214,18 @@ fn resolve(c: char, layout: HKL) -> Option<(VIRTUAL_KEY, bool)> {
         return None;
     }
     let r = r as u16;
-    if r & 0x6 != 0 {
+    // VkKeyScanExW packs the VK code in the LOW byte and the shift state
+    // (1=Shift, 2=Ctrl, 4=Alt) in the HIGH byte. Testing the low byte instead
+    // gave phantom Shift for odd-VK letters (A/I/Q typed uppercase).
+    let state = (r >> 8) as u8;
+    if state & 0x6 != 0 {
         return None;
     }
     let vk = VIRTUAL_KEY(r & 0xFF);
     if vk.0 == 0 {
         return None;
     }
-    Some((vk, r & 0x1 != 0))
+    Some((vk, state & 0x1 != 0))
 }
 
 fn scan_of(vk: VIRTUAL_KEY, layout: HKL) -> u16 {
@@ -478,14 +491,33 @@ fn check_uipi(target: HWND) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure predicate: the interactive desktop is named "Default"; secure desktops
+/// (UAC consent, lock screen) are others — canonically "Winlogon".
+fn is_secure_desktop_name(name: &str) -> bool {
+    !name.is_empty() && !name.eq_ignore_ascii_case("Default")
+}
+
 fn on_secure_desktop() -> bool {
-    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
-        Ok(d) => {
-            let _ = unsafe { CloseDesktop(d) };
-            true
+    // OpenInputDesktop succeeds on the ordinary interactive desktop too, so a
+    // successful open alone must NOT read as "secure" (it blocked all typing).
+    // Compare the desktop's name: secure iff it is not the "Default" desktop.
+    // Fail open (false) on any query failure, same as before.
+    let Ok(d) = (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }) else {
+        return false;
+    };
+    let mut needed = 0u32;
+    let _ = unsafe { GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, None, 0, Some(&mut needed)) };
+    let name = if needed == 0 {
+        None
+    } else {
+        let mut buf = vec![0u16; (needed as usize / 2) + 1];
+        match unsafe { GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(buf.as_mut_ptr().cast()), needed, Some(&mut needed)) } {
+            Ok(()) => Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string()),
+            Err(_) => None,
         }
-        Err(_) => false,
-    }
+    };
+    let _ = unsafe { CloseDesktop(d) };
+    name.map(|n| is_secure_desktop_name(&n)).unwrap_or(false)
 }
 
 fn wait_foreground(target: HWND, budget: Duration) -> bool {
@@ -555,12 +587,12 @@ pub fn type_text_into(
     {
         return Err("already typing".into());
     }
+    let _guard = ActiveGuard;
     ABORT.store(false, Ordering::SeqCst);
     SENT.store(0, Ordering::SeqCst);
     let started = Instant::now();
 
     let result = type_inner(text, st, target, resume_from);
-    ACTIVE.store(false, Ordering::SeqCst);
 
     let (aborted, chars, reason) = result?;
     Ok(Report {
@@ -652,6 +684,8 @@ fn type_inner(
 
     let mut i = resume_from;
     let mut burst = 0u32;
+    // Deferred mistakes for the end-of-run review pass: (line, col, correct char).
+    let mut deferred: Vec<(usize, usize, char)> = Vec::new();
     let mut prev_hand: Option<u8> = None;
 
     macro_rules! guard {
@@ -714,15 +748,80 @@ fn type_inner(
         let mut late: Vec<char> = Vec::new();
         let mut corrected_late = false;
 
-        if rng.gen::<f64>() < typo_rate && c.is_ascii_alphanumeric() {
+        let typo_roll = rng.gen::<f64>();
+        if typo_roll < typo_rate && c.is_ascii_alphanumeric() {
+            let mode = rng.gen::<f64>();
+            // Transposition: fingers swap order — type next char, then this one,
+            // notice, backspace both, retype in the right order.
+            if mode < 0.20 {
+                if let Some(&n) = cs.get(i + 1).filter(|n| n.is_ascii_alphanumeric()) {
+                    let n_iv = sample(&mut rng, base, sigma) * 0.9;
+                    if press_char(n, hold_for(n_iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if press_char(c, hold_for(n_iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if !pace(Duration::from_millis(rng.gen_range(150..420))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    guard!(i);
+                    for _ in 0..2 {
+                        if press_vk(VK_BACK, layout)? {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
+                    }
+                    if !pace(Duration::from_millis(rng.gen_range(70..170))) {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if press_char(c, hold_for(n_iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    if press_char(n, hold_for(n_iv, &mut rng), layout)? {
+                        return Ok((true, i, Some("aborted by user".into())));
+                    }
+                    i += 2;
+                    prev_hand = hand(n);
+                    corrected_late = true;
+                }
+            }
+            // Deferred mistake (long runs only, capped): leave the wrong char in
+            // place and fix it in the end-of-run review pass below.
+            if !corrected_late && mode < 0.35 && cs.len() > 400 && deferred.len() < 2 {
+                if let Some(w) = neighbour(c, &mut rng) {
+                    let line = cs[..i].iter().filter(|&&ch| ch == '\n').count();
+                    let line_start = cs[..i].iter().rposition(|&ch| ch == '\n').map(|p| p + 1).unwrap_or(0);
+                    let line_end = cs[i..].iter().position(|&ch| ch == '\n').map(|p| i + p).unwrap_or(cs.len());
+                    if line_end - line_start <= 100 {
+                        deferred.push((line, i - line_start, c));
+                        let w_iv = sample(&mut rng, base, sigma) * 0.9;
+                        if press_char(w, hold_for(w_iv, &mut rng), layout)? {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
+                        i += 1;
+                        prev_hand = hand(w);
+                        corrected_late = true;
+                        if !pace(Duration::from_millis(rng.gen_range(90..220))) {
+                            return Ok((true, i, Some("aborted by user".into())));
+                        }
+                    }
+                }
+            }
+            if !corrected_late {
             if let Some(w) = neighbour(c, &mut rng) {
-                let late_fix = rng.gen::<f64>() < 0.35;
+                let late_fix = mode < 0.75;
                 let w_iv = sample(&mut rng, base, sigma) * 0.9;
                 if press_char(w, hold_for(w_iv, &mut rng), layout)? {
                     return Ok((true, i, Some("aborted by user".into())));
                 }
                 if late_fix {
-                    let k = rng.gen_range(1..=3usize);
+                    // Correct at the word end, like a human who notices on finishing the word.
+                    let max_k = cs[i + 1..]
+                        .iter()
+                        .take_while(|&&n| n != ' ' && n != '\n')
+                        .count()
+                        .clamp(1, 6);
+                    let k = rng.gen_range(1..=max_k);
                     for _ in 0..k {
                         let Some(&n) = cs.get(i + 1 + typed_extra) else {
                             break;
@@ -785,6 +884,7 @@ fn type_inner(
                     }
                 }
             }
+            }
         }
 
         if !corrected_late {
@@ -818,6 +918,53 @@ fn type_inner(
                 burst = rng.gen_range(2..5);
             }
             if !pace(Duration::from_secs_f64(gap / 1000.0)) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+        }
+    }
+
+    // Deferred review pass: mistakes left in place during the run get fixed now
+    // that typing is done — walk from the top to each recorded (line, col),
+    // backspace the wrong char, type the right one. Skipped when focus moved.
+    if !deferred.is_empty() && st.editor != EditorKind::Rich && unsafe { GetForegroundWindow() } == target {
+        for &(line, col, correct) in &deferred {
+            if ABORT.load(Ordering::SeqCst) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if press_ctrl_vk(VK_HOME, layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if !pace(Duration::from_millis(rng.gen_range(180..380))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            for _ in 0..line {
+                if press_vk(VK_DOWN, layout)? {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
+                if !pace(Duration::from_millis(rng.gen_range(60..130))) {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
+            }
+            for _ in 0..col {
+                if press_vk(VK_RIGHT, layout)? {
+                    return Ok((true, i, Some("aborted by user".into())));
+                }
+            }
+            if !pace(Duration::from_millis(rng.gen_range(150..350))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            guard!(i);
+            if press_vk(VK_BACK, layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if !pace(Duration::from_millis(rng.gen_range(80..180))) {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            let c_iv = sample(&mut rng, base, sigma);
+            if press_char(correct, hold_for(c_iv, &mut rng), layout)? {
+                return Ok((true, i, Some("aborted by user".into())));
+            }
+            if !pace(Duration::from_millis(rng.gen_range(120..260))) {
                 return Ok((true, i, Some("aborted by user".into())));
             }
         }
@@ -930,6 +1077,34 @@ mod tests {
     fn autopair_handles_the_buffer_end() {
         let cs: Vec<char> = "(".chars().collect();
         assert_eq!(autopair_skip(&cs, 0), None);
+    }
+
+    #[test]
+    fn resolve_reads_shift_state_from_high_byte() {
+        // Regression: shift state was read from the VK byte, so odd-VK letters
+        // (A/I/Q) were sent with a phantom Shift and printed uppercase.
+        let layout = unsafe { GetKeyboardLayout(0) };
+        if layout.0.is_null() {
+            return;
+        }
+        let lower = resolve('a', layout).expect("a resolves");
+        assert!(!lower.1, "lowercase a must not need Shift");
+        let upper = resolve('A', layout).expect("A resolves");
+        assert!(upper.1, "uppercase A needs Shift");
+        assert_eq!(resolve('a', layout).map(|(v, _)| v), resolve('A', layout).map(|(v, _)| v));
+        let paren = resolve(')', layout).expect(") resolves");
+        assert!(paren.1, ") needs Shift on en-US");
+        let digit = resolve('1', layout).expect("1 resolves");
+        assert!(!digit.1, "digit 1 must not need Shift");
+    }
+
+    #[test]
+    fn secure_desktop_name_predicate() {
+        assert!(!is_secure_desktop_name("Default"));
+        assert!(!is_secure_desktop_name("default"));
+        assert!(!is_secure_desktop_name(""));
+        assert!(is_secure_desktop_name("Winlogon"));
+        assert!(is_secure_desktop_name("SAWinsta\\Winlogon"));
     }
 
     #[test]

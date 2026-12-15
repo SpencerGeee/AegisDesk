@@ -23,9 +23,9 @@ objects       = ["\\BaseNamedObjects\\AegisDesk.Capture.v3"]
 registry      = ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\RhMon"]
 
 [typing]
-wpm              = 62.0   # 45 slow / 62 normal / 120 when time is short
+wpm              = 88.0   # 62 measured / 88 normal / 120 when time is short
 wpm_jitter       = 0.12
-typo_rate        = 0.022
+typo_rate        = 0.03
 typo_jitter      = 0.5
 pause_punct      = true
 autopair         = true    # profile overrides per target
