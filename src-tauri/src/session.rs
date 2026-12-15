@@ -112,8 +112,10 @@ async fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
         let app3 = app2.clone();
         let ok = stealth::install(raw, move |ok| {
             update_stealth(&app3, |s| {
+                if !s.excluded_from_capture && ok {
+                    s.dwm_recovery_count += 1;
+                }
                 s.excluded_from_capture = ok;
-                s.dwm_recovery_count += 1;
                 s.last_verified_unix_ms = now_ms();
             });
         });
@@ -122,8 +124,15 @@ async fn install_stealth(app: &AppHandle) -> anyhow::Result<bool> {
     let locked = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false))
         .await
         .unwrap_or(false);
-    // The install path only tries once; reconcile all tracked top-levels here before the first show.
-    let reconciled = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
+    // The install path only tries once; reconcile all tracked top-levels here before the first
+    // show. The window is still hidden, so judge visibility-tolerantly: the watchdog re-verifies
+    // within 700 ms of the show and hides on a genuine refusal.
+    let reconciled = tokio::task::spawn_blocking(|| {
+        stealth::assert_all();
+        crate::win32::affinity::verify_visible(&tracked_hwnds())
+    })
+    .await
+    .unwrap_or(false);
     Ok(locked || reconciled)
 }
 
@@ -253,9 +262,11 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     } else {
         None
     };
-    // `--require-green` gate: refuse the first show unless the OS confirms every tracked
-    // top-level window is excluded. The session still runs (audio/STT), just unseen.
-    let green = !require_green() || crate::win32::affinity::verify_all(&tracked_hwnds());
+    // `--require-green` gate: refuse the first show unless every tracked top-level window
+    // is verified excluded. Judged pre-show (window still hidden, affinity reads 0x0 with
+    // no DWM surface), so this is visibility-tolerant like the watchdog, which re-verifies
+    // within 700 ms of the show and hides on a genuine refusal. Session still runs unseen.
+    let green = !require_green() || crate::win32::affinity::verify_visible(&tracked_hwnds());
     if !green {
         eprintln!("AEGISDESK_GATE=blocked");
         tracing::error!("AEGISDESK_GATE=blocked: --require-green and capture exclusion is not verified");
@@ -1051,7 +1062,12 @@ pub async fn set_stealth_opts(app: &AppHandle, click_through: Option<bool>, opac
             crate::win32::capture::set_live(false);
             crate::state::cancel_stream(app, None);
         } else {
-            let ok = tokio::task::spawn_blocking(stealth::assert_all).await.unwrap_or(0) > 0;
+            let ok = tokio::task::spawn_blocking(|| {
+                stealth::assert_all();
+                crate::win32::affinity::verify_visible(&tracked_hwnds())
+            })
+            .await
+            .unwrap_or(false);
             update_stealth(app, |s| {
                 s.excluded_from_capture = ok;
                 s.last_verified_unix_ms = now_ms();

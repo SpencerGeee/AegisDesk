@@ -197,7 +197,12 @@ fn request_reassert() {
         return;
     }
     let _ = std::thread::Builder::new().name("stealth-reassert".into()).spawn(|| {
-        let ok = assert_all() > 0;
+        assert_all();
+        // Hidden windows have no DWM surface and read 0x0; judge only what is on
+        // screen, or the badge flips to "unlocked" every time a peek-only preset
+        // hides the HUD.
+        let tracked: Vec<HWND> = targets().iter().map(|&r| hwnd(r)).collect();
+        let ok = crate::win32::affinity::verify_visible(&tracked);
         REASSERTING.store(false, Ordering::SeqCst);
         notify(ok);
     });
