@@ -38,6 +38,24 @@ fn window() -> Option<tauri::WebviewWindow> {
 /// Idempotent: repeated `true` from a key repeat just re-arms the idle timer.
 pub fn set(on: bool) {
     if on {
+        // No live session (after close/exit): never resurrect the overlay. The
+        // frontend peek re-arm (answer card, every 4s) would otherwise re-show a
+        // closed session's HUD within seconds of exiting to the workspace.
+        let live = app_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|app| {
+                app.state::<crate::state::AppState>()
+                    .live
+                    .try_lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        if !live {
+            return;
+        }
         if VISIBLE.load(Ordering::SeqCst) {
             arm_idle();
             return;

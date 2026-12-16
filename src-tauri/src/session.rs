@@ -182,7 +182,10 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     // Auto-bind: tray/CLI launches pass None and should still get repo context from the
     // last bound project; only an explicit standalone launch (workspace secondary button)
     // opts out. A deleted project falls back to standalone rather than failing the launch.
-    let (project_id, project_name) = match project_id {
+    // Binding model: an explicit project id binds that one repo; no id (tray/CLI) binds
+    // EVERY indexed repo (multi-project brief + cross-project RAG) so the interviewer can
+    // switch repos mid-session without relaunching; explicit standalone opts out entirely.
+    let (project_id, project_name, multi) = match project_id {
         Some(id) => {
             let lookup = id.clone();
             let name = state
@@ -191,25 +194,21 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
                 .await
                 .ok()
                 .flatten();
-            (Some(id), name)
+            (Some(id), name, false)
         }
-        None if !standalone => match settings.last_project_id.clone() {
-            Some(id) => {
-                let lookup = id.clone();
-                let name = state
-                    .db
-                    .call(move |c| Ok(crate::db::project_repo::summary(c, &lookup).map(|p| p.name).ok()))
-                    .await
-                    .ok()
-                    .flatten();
-                match name {
-                    Some(n) => (Some(id), Some(n)),
-                    None => (None, None),
-                }
+        None if !standalone => {
+            let projects = state
+                .db
+                .call(|c| crate::db::project_repo::list(c))
+                .await
+                .unwrap_or_default();
+            if projects.is_empty() {
+                (None, None, false)
+            } else {
+                (None, Some(format!("All projects ({})", projects.len())), true)
             }
-            None => (None, None),
-        },
-        None => (None, None),
+        }
+        None => (None, None, false),
     };
     if let Some(pid) = &project_id {
         if settings.last_project_id.as_deref() != Some(pid.as_str()) {
@@ -219,18 +218,22 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         }
     }
     let cfg = crate::config::load();
-    let (brief, brief_hash) = match &project_id {
-        Some(pid) => {
+    let (brief, brief_hash) = match (&project_id, multi) {
+        (Some(pid), _) => {
             let (b, h) = crate::workspace::engine::freeze_brief(&state, pid).await?;
             (Some(b), Some(h))
         }
-        None => (None, None),
+        (None, true) => {
+            let (b, h) = crate::workspace::engine::freeze_multi_brief(&state).await.unwrap_or_default();
+            if b.is_empty() { (None, None) } else { (Some(b), Some(h)) }
+        }
+        (None, false) => (None, None),
     };
     let first = settings.providers.iter().find(|p| p.enabled).cloned();
     let session = LiveSession {
         id: new_id(),
         project_id: project_id.clone(),
-        mode: if project_id.is_some() { "bound" } else { "standalone" }.into(),
+        mode: if project_id.is_some() || multi { "bound" } else { "standalone" }.into(),
         stt_backend: format!("{pref:?}").to_lowercase(),
         llm_provider: first.as_ref().map(|p| p.label.clone()).unwrap_or_default(),
         llm_model: first.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
@@ -651,17 +654,23 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
                     *p = d.text.clone();
                 }
                 // Speculative pre-retrieval on a stable partial, at most every 1.2 s.
-                if let Some(pid) = rt.session.project_id.clone() {
-                    if d.text.split_whitespace().count() >= 5 && last_spec.elapsed() >= Duration::from_millis(1200) {
-                        last_spec = Instant::now();
-                        let (spec, text, app2) = (rt.spec.clone(), d.text.clone(), app.clone());
-                        tauri::async_runtime::spawn(async move {
-                            let st = app2.state::<AppState>();
-                            if let Ok((hits, _, _)) = crate::workspace::engine::retrieve(&st, &pid, &text, 6).await {
-                                spec.put(&text, hits);
-                            }
-                        });
-                    }
+                if (rt.session.project_id.is_some() || rt.session.mode == "bound")
+                    && d.text.split_whitespace().count() >= 5
+                    && last_spec.elapsed() >= Duration::from_millis(1200)
+                {
+                    last_spec = Instant::now();
+                    let (spec, text, app2) = (rt.spec.clone(), d.text.clone(), app.clone());
+                    let pid_opt = rt.session.project_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app2.state::<AppState>();
+                        let res = match &pid_opt {
+                            Some(pid) => crate::workspace::engine::retrieve(&st, pid, &text, 6).await,
+                            None => crate::workspace::engine::retrieve_all(&st, &text, 6).await,
+                        };
+                        if let Ok((hits, _, _)) = res {
+                            spec.put(&text, hits);
+                        }
+                    });
                 }
             }
             continue;
@@ -835,14 +844,18 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
 
     // RAG (bound mode only): speculative L1 cache hit or fresh hybrid search.
     let (mut hits, mut embed_ms, mut search_ms): (Vec<SearchHit>, Option<f64>, Option<f64>) = (vec![], None, None);
-    if let Some(pid) = &rt.session.project_id {
+    if rt.session.project_id.is_some() || rt.session.mode == "bound" {
         if let Some(cached) = rt.spec.get(&q) {
             hits = cached;
             embed_ms = Some(0.0);
             search_ms = Some(0.0);
         } else {
             let probe = format!("{q}\n{}", crate::workspace::engine::truncate(&screen.text, 400));
-            if let Ok((h, e, s)) = crate::workspace::engine::retrieve(&state, pid, &probe, 6).await {
+            let res = match &rt.session.project_id {
+                Some(pid) => crate::workspace::engine::retrieve(&state, pid, &probe, 6).await,
+                None => crate::workspace::engine::retrieve_all(&state, &probe, 6).await,
+            };
+            if let Ok((h, e, s)) = res {
                 hits = h;
                 embed_ms = Some(e);
                 search_ms = Some(s);
@@ -1001,6 +1014,7 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
     crate::win32::inject::stop();
     crate::win32::capture::teardown();
     stealth::teardown();
+    crate::win32::peek::set(false);
     hotkeys::unregister(app);
     crate::win32::set_live_priority(false);
     if let Some(w) = app.get_webview_window("overlay") {
@@ -1017,7 +1031,7 @@ pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
         })
         .await?;
     let export = export_session(&state, &rt.session.id, "md").await.ok().map(|p| p.to_string_lossy().to_string());
-    if rt.session.project_id.is_some() {
+    if rt.session.project_id.is_some() || rt.session.mode == "bound" {
         if let Some(w) = app.get_webview_window("workspace") {
             let _ = w.show();
             let _ = w.set_focus();
@@ -1241,6 +1255,20 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                     let cur = app.state::<AppState>().mic_muted.load(Ordering::Relaxed);
                     set_muted(&app, !cur);
                     let _ = app.emit("session:status", status(&app).await);
+                }
+                ExitToWorkspace => {
+                    // End the live session and land in Mode A (workspace beats tray here:
+                    // the operator asked to go back to project context, not to idle).
+                    let _ = close(&app).await;
+                    if let Some(w) = app.get_webview_window("workspace") {
+                        let _ = w.show();
+                        let _ = w.unminimize();
+                        let _ = w.set_focus();
+                    }
+                    if let Some(t) = app.tray_by_id("main") {
+                        let _ = t.set_visible(false);
+                    }
+                    app.state::<AppState>().set_mode(Mode::ModeA);
                 }
                 TypeAnswer => {
                     // C = paste (clipboard, visible in the replay), V = type
