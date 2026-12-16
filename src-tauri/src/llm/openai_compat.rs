@@ -7,11 +7,20 @@ pub struct OpenAiCompat {
     base: String,
     key: Option<Zeroizing<String>>,
     http: reqwest::Client,
+    first_byte: Duration,
 }
 
 impl OpenAiCompat {
     pub fn new(base: &str, key: Option<Zeroizing<String>>) -> Self {
-        Self { base: base.trim_end_matches('/').into(), key, http: http_client() }
+        let base = base.trim_end_matches('/');
+        // Local routers answer or 429 in well under a second when healthy; a hang
+        // there is queueing, so fail over fast instead of burning the full bound.
+        let first_byte = if base.contains("127.0.0.1") || base.contains("localhost") {
+            Duration::from_secs(8)
+        } else {
+            FIRST_BYTE_TIMEOUT
+        };
+        Self { base: base.into(), key, http: http_client(), first_byte }
     }
 }
 
@@ -76,12 +85,12 @@ impl LLMProvider for OpenAiCompat {
             }
             rb.send()
         };
-        let mut resp = send_bounded(send(&body)).await?;
+        let mut resp = send_bounded_timeout(send(&body), self.first_byte).await?;
         if no_think && resp.status() == reqwest::StatusCode::BAD_REQUEST {
             if let Some(o) = body.as_object_mut() {
                 o.remove("reasoning_effort"); // model doesn't accept "none"
             }
-            resp = send_bounded(send(&body)).await?;
+            resp = send_bounded_timeout(send(&body), self.first_byte).await?;
         }
         if !resp.status().is_success() {
             return Err(read_error("openai_compat", resp).await);

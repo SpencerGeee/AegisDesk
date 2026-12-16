@@ -318,7 +318,14 @@ async fn build_provider(cfg: &ProviderConfig, auth: &dyn AuthCredentialProvider)
 pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn send_bounded(f: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>) -> anyhow::Result<reqwest::Response> {
-    match tokio::time::timeout(FIRST_BYTE_TIMEOUT, f).await {
+    send_bounded_timeout(f, FIRST_BYTE_TIMEOUT).await
+}
+
+pub async fn send_bounded_timeout(
+    f: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    bound: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    match tokio::time::timeout(bound, f).await {
         Ok(r) => Ok(r?),
         Err(_) => Err(anyhow::anyhow!("timed out waiting for first byte")),
     }
@@ -341,6 +348,10 @@ pub struct RoutedStream {
 /// then move to the next enabled provider. Failover happens before the first token only.
 pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, mut req: CompletionRequest, need_vision: bool) -> anyhow::Result<RoutedStream> {
     let mut errors = vec![];
+    // Global failover budget: without it, a long chain of hanging providers stacks
+    // per-provider first-byte timeouts into minutes of TTFT (observed 221s).
+    let started = std::time::Instant::now();
+    const FAILOVER_BUDGET: Duration = Duration::from_secs(35);
     if req.json_schema.is_some() {
         req.web_query = None;
     }
@@ -354,6 +365,10 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
     let enabled: Vec<&ProviderConfig> = chain.iter().filter(|c| c.enabled).collect();
     let ordered = enabled.iter().filter(|c| !cooling(&c.label)).chain(enabled.iter().filter(|c| cooling(&c.label)));
     for cfg in ordered.copied() {
+        if started.elapsed() > FAILOVER_BUDGET {
+            errors.push(format!("failover budget exhausted after {}s", started.elapsed().as_secs()));
+            break;
+        }
         let provider = match build_provider(cfg, auth).await {
             Ok(p) => p,
             Err(e) => {
@@ -396,7 +411,7 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
                 Err(e) => {
                     // 429 = quota/rate limit: retrying the same provider just adds seconds. Bench it, move on now.
                     if let Some(h) = e.downcast_ref::<HttpError>().filter(|h| h.status == 429) {
-                        let quota = ["quota", "exhaust", "limit reached", "freeusagelimit", "insufficient"].iter().any(|k| h.body.to_lowercase().contains(k));
+                        let quota = ["quota", "exhaust", "limit reached", "freeusagelimit", "insufficient", "paused", "rate_limit"].iter().any(|k| h.body.to_lowercase().contains(k));
                         cool(&cfg.label, if quota { 600 } else { 60 });
                         errors.push(format!("{}: {}", cfg.label, if quota { "quota exhausted" } else { "rate limited" }));
                         break;
