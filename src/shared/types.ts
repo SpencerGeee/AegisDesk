@@ -85,6 +85,7 @@ export interface LiveStatus {
   session: LiveSession | null; stt_backend: Record<string, string>; stt_error: string | null; vad: string; ocr: string;
   screen_title: string | null; screen_chars: number; auto_answer: boolean; hotkey_errors: string[];
   dropped_frames: number; audio_recoveries: number; jitter_ms: number; answering: boolean; last_question: string | null;
+  project_name: string | null; mic_muted: boolean;
 }
 export interface OverlayStatus { stealth: StealthStatus; live: LiveStatus; hook: HookStatus }
 export interface TranscriptDelta {

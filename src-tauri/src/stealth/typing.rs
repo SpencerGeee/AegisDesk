@@ -146,6 +146,30 @@ pub async fn stealth_type(
             &class_name_of(target),
             &window_title_of(target),
         );
+        // Browser editors (Monaco/Docs) only receive SendInput when an editable
+        // element has focus. Click into the editor pane (~60% across, right of
+        // HackerRank's problem pane at ~52% and inside typical textareas) so
+        // keystrokes land in the document instead of vanishing into page chrome.
+        // Caret parking (Ctrl+End) in the typer makes the click's caret placement
+        // irrelevant; the click never leaves the target window.
+        if class_name_of(target).contains("Chrome_WidgetWin") {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetCursorPos};
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if unsafe { GetWindowRect(target, &mut r) }.is_ok() {
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                if w > 80 && h > 80 {
+                    let (x, y) = (r.left + (w * 3) / 5, r.top + (h * 3) / 5);
+                    unsafe {
+                        let _ = SetCursorPos(x, y);
+                        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+        }
         if let Some(on) = prof.composite {
             crate::win32::capture::set_live(on);
         }

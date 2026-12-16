@@ -37,10 +37,10 @@ export default function WorkspaceApp() {
     void loadProjects().then(() => select(pid));
   });
 
-  const launch = async (projectId: string | null) => {
+  const launch = async (projectId: string | null, standalone = false) => {
     setLaunching(true);
     try {
-      await api.launchOverlay(projectId);
+      await api.launchOverlay(projectId, "auto", standalone);
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -64,7 +64,7 @@ export default function WorkspaceApp() {
     <div className="flex h-full bg-obsidian text-zinc-100">
       <aside className="flex w-[248px] shrink-0 flex-col border-r border-hairline bg-panel">
         <div className="flex items-center gap-3 px-4 pb-5 pt-5">
-          <span className="grid size-7 place-items-center rounded-[8px] bg-accent text-on-accent">
+          <span className="grid size-7 place-items-center rounded-[8px] bg-gradient-to-br from-ai-violet-strong to-smo-primary text-white shadow-[0_0_16px_-4px_var(--color-ai-violet)]">
             <ShieldCheck size={15} />
           </span>
           <div className="leading-tight">
@@ -107,7 +107,7 @@ export default function WorkspaceApp() {
                 onClick={() => void select(p.id)}
                 className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-colors duration-150 ${on ? "bg-raised" : "hover:bg-raised/60"}`}
               >
-                <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-accent" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
+                <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-ai-violet shadow-[0_0_8px_0_var(--color-ai-violet)]" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
                 <span className="min-w-0">
                   <span className={`block truncate text-[13px] ${on ? "text-zinc-50" : "text-zinc-300"}`}>{p.name}</span>
                   <span className="tnum block text-[11.5px] text-mute">
@@ -120,10 +120,10 @@ export default function WorkspaceApp() {
         </div>
         <div className="flex flex-col gap-2 border-t border-hairline p-3">
           <Button variant="primary" className="h-9 w-full !justify-start" disabled={!selectedId || launching} onClick={() => launch(selectedId)} title={selectedId ? undefined : "Select a project first"}>
-            <Radio size={15} /> {launching ? "Launching…" : "Launch walkthrough"}
+            <Radio size={15} className={launching ? "animate-breathe" : undefined} /> {launching ? "Launching…" : "Launch walkthrough"}
             <kbd className="ml-auto rounded-[5px] bg-on-accent/10 px-1.5 py-0.5 text-on-accent/70">Ctrl⇧L</kbd>
           </Button>
-          <Button variant="subtle" className="w-full" disabled={launching} onClick={() => launch(null)}>
+          <Button variant="subtle" className="w-full" disabled={launching} onClick={() => launch(null, true)}>
             Open overlay without a project
           </Button>
         </div>

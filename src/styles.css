@@ -34,6 +34,25 @@
   --font-mono: "Geist Mono Variable", "Cascadia Code", Consolas, monospace;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-snap: cubic-bezier(0.32, 0.72, 0, 1);
+  /* Smog-inspired token layer (deconstructed from smog_1.3.4 setup): translucent
+     oklch primary fills, ai-violet accents, emerald focus ring, .625rem radius
+     base, adaptive-opacity surface tiers. Workspace-expressive; HUD stays static. */
+  --color-smo-primary: oklch(62.078% .20567 259.002);
+  --color-smo-primary-fill: oklch(62.078% .20567 259.002 / 0.3);
+  --color-smo-primary-fill-hover: oklch(62.078% .20567 259.002 / 0.4);
+  --color-ai-violet: #a78bfa;
+  --color-ai-violet-strong: #8b5cf6;
+  --color-focus-ring: #34d399;
+  --radius: .625rem;
+  --adaptive-opacity-low: .15;
+  --adaptive-opacity-medium: .25;
+  --adaptive-opacity-high: .35;
+  --adaptive-border-opacity: .6;
+  --animate-breathe: breathe 2.4s ease-in-out infinite;
+  @keyframes breathe {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .55; transform: scale(.82); }
+  }
 }
 
 @layer base {
@@ -51,7 +70,7 @@
   ::selection { background: rgb(226 112 58 / 0.3); color: var(--color-zinc-50); }
   input, textarea, select { caret-color: var(--color-accent); }
   ::placeholder { color: var(--color-mute); opacity: 0.8; }
-  :focus-visible { outline: 2px solid rgb(226 112 58 / 0.7); outline-offset: 2px; border-radius: 8px; }
+  :focus-visible { outline: 2px solid rgb(52 211 153 / 0.75); outline-offset: 2px; border-radius: 8px; }
   input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; }
   kbd { font-family: var(--font-mono); font-size: 10px; }
   table, dd, time, .tnum { font-variant-numeric: tabular-nums; }

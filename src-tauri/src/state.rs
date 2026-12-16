@@ -8,7 +8,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -45,6 +45,10 @@ pub struct AppSettings {
     /// GitHub OAuth App client ID for device-flow sign-in (public value, not a secret).
     #[serde(default)]
     pub github_client_id: String,
+    /// Last project bound to a live overlay launch; tray/CLI launches auto-bind it
+    /// so repo context is the default, not an accident of which button was pressed.
+    #[serde(default)]
+    pub last_project_id: Option<String>,
 }
 
 pub const PROVIDERS_REV: u32 = 2;
@@ -67,6 +71,7 @@ impl Default for AppSettings {
             web_search: true,
             providers_rev: PROVIDERS_REV,
             github_client_id: String::new(),
+            last_project_id: None,
         }
     }
 }
@@ -80,6 +85,8 @@ pub struct AppState {
     pub streams: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     pub stealth: Mutex<StealthStatus>,
     pub overlay_hwnd: AtomicIsize,
+    /// Self-mute: candidate-mic frames are drained before VAD/STT while true.
+    pub mic_muted: Arc<AtomicBool>,
     pub live: tokio::sync::Mutex<Option<crate::session::LiveRuntime>>,
     pub sidecar: OnceLock<Arc<WhisperSidecar>>,
 }
@@ -98,6 +105,7 @@ impl AppState {
             streams: Mutex::new(HashMap::new()),
             stealth: Mutex::new(StealthStatus { opacity: 0.88, ..Default::default() }),
             overlay_hwnd: AtomicIsize::new(0),
+            mic_muted: Arc::new(AtomicBool::new(false)),
             live: tokio::sync::Mutex::new(None),
             sidecar: OnceLock::new(),
         })

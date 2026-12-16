@@ -7,6 +7,8 @@ import {
   Keyboard,
   Lock,
   LockOpen,
+  Mic,
+  MicOff,
   MessageSquare,
   MoreHorizontal,
   MousePointerClick,
@@ -78,9 +80,12 @@ export default function ControlPill({
   onKeys,
   solve,
   onSolve,
+  micMuted,
+  onMuteToggle,
   notices,
   onNotices,
   presetLabel,
+  projectName,
   onPreset,
   style,
   onStyle,
@@ -92,6 +97,9 @@ export default function ControlPill({
   notices: boolean;
   onNotices: () => void;
   presetLabel: string;
+  projectName?: string | null;
+  micMuted?: boolean;
+  onMuteToggle?: () => void;
   onPreset: (id: string) => void;
   style: AnswerStyle;
   onStyle: () => void;
@@ -171,6 +179,13 @@ export default function ControlPill({
         <Btn title={`Auto-solve from screen text (silent tests): ${solve ? "on" : "off"} (Ctrl+Shift+A)`} on={solve} onClick={onSolve}>
           <Wand2 size={13} /> Solve
         </Btn>
+        <Btn
+          title={micMuted ? "You are muted — click or Ctrl+Shift+M to unmute" : "Mute your mic (Ctrl+Shift+M)"}
+          on={!!micMuted}
+          onClick={() => onMuteToggle?.()}
+        >
+          {micMuted ? <MicOff size={13} /> : <Mic size={13} />} {micMuted ? "Muted" : "Mic"}
+        </Btn>
         <Btn title="Peek: show only while held (Alt+`)" on={peeking} onClick={peek}>
           {peeking ? <Eye size={13} /> : <EyeOff size={13} />}
         </Btn>
@@ -181,6 +196,14 @@ export default function ControlPill({
         >
           {locked ? <Lock size={12} /> : <LockOpen size={12} />}
         </span>
+        {projectName && (
+          <span
+            className="max-w-[130px] truncate rounded-full border border-ai-violet/30 bg-ai-violet/10 px-2 py-0.5 text-[11px] font-medium text-zinc-50/85"
+            title={`Bound project: ${projectName} — answers use this repo's context`}
+          >
+            {projectName}
+          </span>
+        )}
         <Btn title="More" on={menu} onClick={() => setMenu((m) => !m)}>
           <MoreHorizontal size={14} />
         </Btn>

@@ -21,3 +21,7 @@ fallbacks = ["Ctrl+Alt+N"]
 [hide]
 primary = "Ctrl+Shift+H"
 fallbacks = ["Ctrl+Alt+H"]
+
+[mute]
+primary = "Ctrl+Shift+M"
+fallbacks = ["Ctrl+Alt+M"]

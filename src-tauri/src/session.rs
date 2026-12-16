@@ -52,6 +52,9 @@ pub struct LiveStatus {
     pub jitter_ms: f64,
     pub answering: bool,
     pub last_question: Option<String>,
+    /// Bound project display name, when the session launched bound (HUD badge).
+    pub project_name: Option<String>,
+    pub mic_muted: bool,
 }
 
 struct Seg {
@@ -170,12 +173,51 @@ pub fn publish_overlay_geometry(app: &AppHandle) {
     crate::win32::capture::publish(hwnd, pos.x, pos.y, size.width as i32, size.height as i32, alpha);
 }
 
-pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPreference) -> anyhow::Result<LiveSession> {
+pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPreference, standalone: bool) -> anyhow::Result<LiveSession> {
     let state = app.state::<AppState>();
     if let Some(rt) = state.live.lock().await.as_ref() {
         return Ok(rt.session.clone());
     }
     let settings = state.settings().await;
+    // Auto-bind: tray/CLI launches pass None and should still get repo context from the
+    // last bound project; only an explicit standalone launch (workspace secondary button)
+    // opts out. A deleted project falls back to standalone rather than failing the launch.
+    let (project_id, project_name) = match project_id {
+        Some(id) => {
+            let lookup = id.clone();
+            let name = state
+                .db
+                .call(move |c| Ok(crate::db::project_repo::summary(c, &lookup).map(|p| p.name).ok()))
+                .await
+                .ok()
+                .flatten();
+            (Some(id), name)
+        }
+        None if !standalone => match settings.last_project_id.clone() {
+            Some(id) => {
+                let lookup = id.clone();
+                let name = state
+                    .db
+                    .call(move |c| Ok(crate::db::project_repo::summary(c, &lookup).map(|p| p.name).ok()))
+                    .await
+                    .ok()
+                    .flatten();
+                match name {
+                    Some(n) => (Some(id), Some(n)),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    if let Some(pid) = &project_id {
+        if settings.last_project_id.as_deref() != Some(pid.as_str()) {
+            let mut s2 = settings.clone();
+            s2.last_project_id = Some(pid.clone());
+            let _ = state.db.call(move |c| crate::db::project_repo::set_setting::<crate::state::AppSettings>(c, "app", &s2)).await;
+        }
+    }
     let cfg = crate::config::load();
     let (brief, brief_hash) = match &project_id {
         Some(pid) => {
@@ -301,6 +343,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         session: Some(session.clone()),
         auto_answer: settings.auto_answer,
         hotkey_errors,
+        project_name,
         ..Default::default()
     }));
     let stop = Arc::new(AtomicBool::new(false));
@@ -410,7 +453,13 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
         // ponytail: capture thread is not joined on close; it observes `stop` within 10 ms and exits on its own.
         let _capture = wasapi::spawn_capture(ch, prod, stop.clone(), stats, on_event);
         let (ftx, frx) = tokio::sync::mpsc::channel::<AudioFrame>(1024);
-        let (stop_p, hist, models, status_p) = (stop.clone(), rt.history.clone(), state.models_dir.clone(), status.clone());
+        let (stop_p, hist, models, status_p, mic_muted) = (
+            stop.clone(),
+            rt.history.clone(),
+            state.models_dir.clone(),
+            status.clone(),
+            state.mic_muted.clone(),
+        );
         std::thread::Builder::new().name(format!("vad-{ch:?}")).spawn(move || {
             let mut vad = vad::Vad::load(&models);
             if let Ok(mut s) = status_p.lock() {
@@ -428,6 +477,10 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
                     continue;
                 }
                 filled = 0;
+                // Self-mute: drain candidate frames before VAD/STT so nothing is transcribed.
+                if ch == SpeakerChannel::Candidate && mic_muted.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if ch == SpeakerChannel::Interviewer {
                     if let Ok(mut h) = hist.lock() {
                         h.extend(frame.iter().copied());
@@ -1113,10 +1166,19 @@ pub async fn status(app: &AppHandle) -> LiveStatus {
             let sc = rt.screen.read().map(|x| (x.window_title.clone(), x.text.len())).unwrap_or_default();
             s.screen_title = Some(sc.0);
             s.screen_chars = sc.1;
+            s.mic_muted = state.mic_muted.load(Ordering::Relaxed);
             s
         }
         None => LiveStatus::default(),
     }
+}
+
+/// Self-mute toggle (pill button + Ctrl+Shift+M): candidate-mic frames are drained
+/// before VAD/STT while on, so nothing the operator says is transcribed or answered.
+pub fn set_muted(app: &AppHandle, on: bool) -> bool {
+    app.state::<AppState>().mic_muted.store(on, Ordering::Relaxed);
+    tracing::info!("mic muted={on}");
+    on
 }
 
 /// Toggle HUD typing mode (see `stealth::set_typing`). Runs on the UI thread that owns the HWND.
@@ -1174,6 +1236,11 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                         let _ = w.unminimize();
                         let _ = w.set_focus();
                     }
+                }
+                ToggleMute => {
+                    let cur = app.state::<AppState>().mic_muted.load(Ordering::Relaxed);
+                    set_muted(&app, !cur);
+                    let _ = app.emit("session:status", status(&app).await);
                 }
                 TypeAnswer => {
                     // C = paste (clipboard, visible in the replay), V = type

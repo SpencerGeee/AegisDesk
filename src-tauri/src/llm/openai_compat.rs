@@ -62,7 +62,10 @@ impl LLMProvider for OpenAiCompat {
             body["response_format"] = json!({"type": "json_object"});
         }
         // Zen's free models all reason by default; thinking first would cost seconds of TTFT in a live call.
-        let no_think = self.base.contains("opencode.ai");
+        // Local routers (FreeLLMAPI at 127.0.0.1) front the same reasoning models — measured
+        // 14-38s TTFT with reasoning on. Suppress there too; routers that reject the field
+        // 400 and the retry below resends without it.
+        let no_think = self.base.contains("opencode.ai") || self.base.contains("127.0.0.1") || self.base.contains("localhost");
         if no_think {
             body["reasoning_effort"] = json!("none");
         }

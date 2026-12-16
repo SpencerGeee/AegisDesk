@@ -12,6 +12,7 @@ export const KEYS: [string, string][] = [
   ["Ctrl ⇧ Enter", "Ask (type)"],
   ["Ctrl ⇧ C", "Copy answer"],
   ["Ctrl ⇧ V", "Type answer"],
+  ["Ctrl ⇧ M", "Mute mic"],
   ["Ctrl ⇧ A", "Auto-solve"],
   ["Alt `", "Peek (hold)"],
   ["Ctrl ⇧ S", "Vision"],
@@ -53,6 +54,8 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
   // Char offset of an aborted type run for the answer text it belongs to, so
   // pressing V again resumes where the caret stopped instead of retyping.
   const resumeRef = useRef<{ text: string; chars: number }>({ text: "", chars: 0 });
+  const sRef = useRef(s);
+  sRef.current = s;
 
   // Archive the live answer once it finishes so it can be revisited after the next one replaces it.
   useEffect(() => {
@@ -111,16 +114,27 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
 
   // C = paste (clipboard copy above, visible in the replay); V = type (SendInput).
   const doType = async () => {
-    if (!full) return;
-    // Never type a half-streamed answer: wait for it to finish (archived
-    // answers viewed via prev/next are complete by definition).
-    if (!old && !s.done) {
-      console.warn("answer still streaming");
-      return;
+    // No text yet is fine while streaming (long TTFT): the wait below covers it.
+    if (!full && !answer) return;
+    // Never type a half-streamed answer — but don't drop the keypress either:
+    // with slow providers the stream can run tens of seconds, and a silently
+    // ignored Ctrl+Shift+V reads as "typing is broken". Wait for completion
+    // (bounded), then type the finished text. Archived answers are complete.
+    if (!old && !sRef.current.done) {
+      const deadline = Date.now() + 120_000;
+      while (!sRef.current.done && !sRef.current.error && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (sRef.current.error) {
+        console.warn("answer failed to stream:", sRef.current.error);
+        return;
+      }
     }
     // Type exactly what is on screen: the display is capped per preset and the
-    // operator cannot proofread what they cannot see.
-    const target = full.length > cap ? full.slice(0, cap) : full;
+    // operator cannot proofread what they cannot see. Re-read the live text after
+    // any wait above — `full` here is the render-time snapshot.
+    const sourceText = old ? full : sRef.current.text || full;
+    const target = sourceText.length > cap ? sourceText.slice(0, cap) : sourceText;
     if (resumeRef.current.text !== target) resumeRef.current = { text: target, chars: 0 };
     setTyping(true);
     try {

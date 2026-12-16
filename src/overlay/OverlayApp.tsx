@@ -41,11 +41,13 @@ function Notices() {
 }
 
 export default function OverlayApp() {
-  const { opacity, hasTalk, hasAnswer } = useLive(
+  const { opacity, hasTalk, hasAnswer, projectName, micMuted } = useLive(
     useShallow((s) => ({
       opacity: s.stealth?.opacity ?? 0.88,
       hasTalk: s.lines.length > 0 || !!s.partial.interviewer || !!s.partial.candidate,
       hasAnswer: !!s.answer || s.past.length > 0,
+      projectName: s.status?.project_name ?? null,
+      micMuted: s.status?.mic_muted ?? false,
     })),
   );
   const { setStealth, setStatus, setHook, onTranscript, setScreen, startAnswer, setSpan } = useLive.getState();
@@ -191,6 +193,9 @@ export default function OverlayApp() {
         notices={notices}
         onNotices={() => setNotices((n) => !n)}
         presetLabel={`${preset.label}${locked ? " (pinned)" : ""}`}
+        projectName={projectName}
+        micMuted={micMuted}
+        onMuteToggle={() => void api.setMuted(!micMuted).catch(() => {})}
         onPreset={choose}
         style={style}
         onStyle={cycleStyle}

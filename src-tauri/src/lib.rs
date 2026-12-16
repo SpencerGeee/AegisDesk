@@ -235,8 +235,8 @@ fn stream_cancel(app: AppHandle, handle_id: Option<String>) -> usize {
 // ───────────────────────────── Bridge / Mode B ─────────────────────────────
 
 #[tauri::command]
-async fn mode_launch_overlay(app: AppHandle, project_id: Option<String>, stt_preference: Option<stt::SttPreference>) -> CmdResult<session::LiveSession> {
-    session::launch(&app, project_id, stt_preference.unwrap_or(stt::SttPreference::Auto)).await.cmd()
+async fn mode_launch_overlay(app: AppHandle, project_id: Option<String>, stt_preference: Option<stt::SttPreference>, standalone: Option<bool>) -> CmdResult<session::LiveSession> {
+    session::launch(&app, project_id, stt_preference.unwrap_or(stt::SttPreference::Auto), standalone.unwrap_or(false)).await.cmd()
 }
 
 #[tauri::command]
@@ -286,6 +286,13 @@ fn overlay_reset(app: AppHandle) {
 #[tauri::command]
 fn overlay_set_typing(app: AppHandle, on: bool) -> CmdResult<()> {
     session::set_typing(&app, on).cmd()
+}
+
+#[tauri::command]
+async fn overlay_set_muted(app: AppHandle, muted: bool) -> CmdResult<bool> {
+    session::set_muted(&app, muted);
+    let _ = app.emit("session:status", session::status(&app).await);
+    Ok(muted)
 }
 
 #[tauri::command]
@@ -672,7 +679,7 @@ pub fn run() {
                     "open" => show_workspace(&app),
                     "overlay" => {
                         tauri::async_runtime::spawn(async move {
-                            if let Err(e) = session::launch(&app, None, stt::SttPreference::Auto).await {
+                            if let Err(e) = session::launch(&app, None, stt::SttPreference::Auto, false).await {
                                 let _ = app.emit("app:error", e.to_string());
                             }
                         });
@@ -700,7 +707,7 @@ pub fn run() {
                 }
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = session::launch(&handle, None, stt::SttPreference::Auto).await {
+                    if let Err(e) = session::launch(&handle, None, stt::SttPreference::Auto, false).await {
                         tracing::error!("overlay launch failed: {e:#}");
                     }
                 });
@@ -765,6 +772,7 @@ pub fn run() {
             github_repos,
             github_clone,
             overlay_set_auto_answer,
+            overlay_set_muted,
             overlay_force_ocr,
             session_export_transcript,
             session_list,

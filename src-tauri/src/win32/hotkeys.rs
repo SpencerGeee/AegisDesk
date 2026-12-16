@@ -20,6 +20,8 @@ pub enum Action {
     /// Type the last answer into the foreground editor (Ctrl+Shift+V).
     /// C = copy/paste (visible), V = type (invisible SendInput).
     TypeAnswer,
+    /// Toggle self-mute (candidate mic drained before VAD/STT).
+    ToggleMute,
     Reset,
     /// Held down: show the HUD until release.  Routed directly to `peek`, not through the session.
     Peek,
@@ -39,6 +41,7 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+Enter", Action::Hud("focus_ask")),
     ("Ctrl+Shift+C", Action::Hud("copy_answer")),
     ("Ctrl+Shift+V", Action::TypeAnswer),
+    ("Ctrl+Shift+M", Action::ToggleMute),
     ("Ctrl+Shift+A", Action::Hud("toggle_solve")),
     ("Ctrl+Shift+N", Action::Hud("toggle_notices")),
     ("Alt+Shift+ArrowUp", Action::Hud("scroll_up")),
@@ -50,14 +53,30 @@ const BINDINGS: &[(&str, Action)] = &[
 ];
 
 /// Tried in order when the primary combo is already claimed by another process.
+/// Every primary has a fallback: a dead combo with no fallback lands in the tray
+/// tooltip as "hotkeys unavailable" and is undiscoverable mid-interview.
 const FALLBACKS: &[(&str, &str)] = &[
+    ("Ctrl+Shift+H", "Ctrl+Alt+H"),
     ("Ctrl+Shift+T", "Ctrl+Alt+T"),
-    ("Ctrl+Shift+O", "Ctrl+Alt+O"),
+    ("Ctrl+Shift+Space", "Ctrl+Alt+Space"),
     ("Ctrl+Shift+S", "Ctrl+Alt+S"),
+    ("Ctrl+Shift+O", "Ctrl+Alt+O"),
+    ("Ctrl+Shift+Q", "Ctrl+Alt+Q"),
+    ("Ctrl+Shift+ArrowLeft", "Ctrl+Alt+ArrowLeft"),
+    ("Ctrl+Shift+ArrowRight", "Ctrl+Alt+ArrowRight"),
+    ("Ctrl+Shift+ArrowUp", "Ctrl+Alt+ArrowUp"),
+    ("Ctrl+Shift+ArrowDown", "Ctrl+Alt+ArrowDown"),
+    ("Ctrl+Shift+Enter", "Ctrl+Alt+Enter"),
     ("Ctrl+Shift+C", "Ctrl+Alt+C"),
     ("Ctrl+Shift+V", "Ctrl+Alt+V"),
+    ("Ctrl+Shift+M", "Ctrl+Alt+M"),
     ("Ctrl+Shift+A", "Ctrl+Alt+A"),
     ("Ctrl+Shift+N", "Ctrl+Alt+N"),
+    ("Alt+Shift+ArrowUp", "Ctrl+Alt+Shift+ArrowUp"),
+    ("Alt+Shift+ArrowDown", "Ctrl+Alt+Shift+ArrowDown"),
+    ("Alt+Shift+ArrowLeft", "Ctrl+Alt+Shift+ArrowLeft"),
+    ("Alt+Shift+ArrowRight", "Ctrl+Alt+Shift+ArrowRight"),
+    ("Ctrl+Shift+R", "Ctrl+Alt+R"),
     ("Alt+`", "Ctrl+Alt+P"),
 ];
 
@@ -84,6 +103,7 @@ fn table_action(a: Action) -> Option<&'static str> {
         Action::Hud("copy_answer") => Some("copy"),
         Action::Hud("toggle_solve") => Some("solve"),
         Action::Hud("toggle_notices") => Some("notices"),
+        Action::ToggleMute => Some("mute"),
         _ => None,
     }
 }

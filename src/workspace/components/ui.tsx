@@ -29,7 +29,7 @@ type Variant = "primary" | "ghost" | "danger" | "warn" | "subtle";
 type Size = "sm" | "md";
 export function Button({ variant = "ghost", size = "md", className = "", ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: Size }) {
   const v: Record<Variant, string> = {
-    primary: "bg-accent text-on-accent font-semibold border-accent hover:bg-accent-hover hover:border-accent-hover disabled:bg-raised disabled:text-zinc-400 disabled:border-hairline",
+    primary: "bg-gradient-to-r from-ai-violet-strong to-smo-primary text-white font-semibold border-transparent shadow-[0_0_18px_-6px_var(--color-ai-violet)] hover:brightness-110 disabled:bg-none disabled:bg-raised disabled:text-zinc-400 disabled:border-hairline disabled:shadow-none",
     ghost: "bg-raised text-zinc-200 border-hairline hover:border-hairline-strong hover:text-zinc-50",
     subtle: "bg-transparent text-mute border-transparent hover:bg-white/[0.05] hover:text-zinc-100",
     danger: "bg-err/10 text-err border-err/35 hover:bg-err/20",

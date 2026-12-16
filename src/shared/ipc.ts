@@ -28,11 +28,12 @@ export const api = {
     invoke<string>("workspace_review_or_email", { projectId, kind, inputDiff, tone }),
   streamCancel: (handleId?: string) => invoke<number>("stream_cancel", { handleId }),
 
-  launchOverlay: (projectId: string | null, sttPreference: T.SttPreference = "auto") =>
-    invoke<T.LiveSession>("mode_launch_overlay", { projectId, sttPreference }),
+  launchOverlay: (projectId: string | null, sttPreference: T.SttPreference = "auto", standalone = false) =>
+    invoke<T.LiveSession>("mode_launch_overlay", { projectId, sttPreference, standalone }),
   closeOverlay: () => invoke<string | null>("mode_close_overlay"),
   setStealth: (opts: { clickThrough?: boolean; opacity?: number; panicHide?: boolean }) =>
     invoke<T.StealthStatus>("overlay_set_stealth_opts", opts),
+  setMuted: (muted: boolean) => invoke<boolean>("overlay_set_muted", { muted }),
   overlayStatus: () => invoke<T.OverlayStatus>("overlay_get_status"),
   triggerAnswer: (trigger: "manual_audio" | "vision_shot" | "ocr_only" | "typed", promptOverride?: string) =>
     invoke<string>("overlay_trigger_answer", { trigger, promptOverride }),
