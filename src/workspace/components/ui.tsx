@@ -10,7 +10,7 @@ export const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
 
 export function Panel({ title, description, actions, children, className = "" }: { title?: ReactNode; description?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={`surface rounded-[12px] p-5 ${className}`}>
+    <section className={`surface rounded-[16px] p-5 ${className}`}>
       {(title || actions) && (
         <header className="mb-4 flex items-start justify-between gap-4">
           <div className="min-w-0">
@@ -84,7 +84,7 @@ type Tone = "zinc" | "accent" | "warn" | "ok" | "err";
 export function Badge({ tone = "zinc", children, dot }: { tone?: Tone; children: ReactNode; dot?: boolean }) {
   const t = {
     zinc: "text-zinc-300 bg-raised border-hairline",
-    accent: "text-accent bg-accent/[0.08] border-accent/25",
+    accent: "text-ai-violet bg-ai-violet/10 border-ai-violet/30",
     warn: "text-warn bg-warn/[0.08] border-warn/25",
     ok: "text-ok bg-ok/[0.08] border-ok/25",
     err: "text-err bg-err/[0.08] border-err/25",
@@ -122,7 +122,7 @@ export function Progress({ value, label }: { value: number | null; label?: React
         {value === null ? (
           <div className="skeleton absolute inset-0 !rounded-full !bg-[linear-gradient(90deg,transparent,rgb(226_112_58/0.6),transparent)]" />
         ) : (
-          <div className="h-full rounded-full bg-accent transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${Math.max(2, Math.min(100, value))}%` }} />
+          <div className="h-full rounded-full bg-gradient-to-r from-ai-violet-strong to-smo-primary transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ width: `${Math.max(2, Math.min(100, value))}%` }} />
         )}
       </div>
       {label && <div className="truncate text-[11.5px] text-mute">{label}</div>}

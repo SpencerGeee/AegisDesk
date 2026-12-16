@@ -62,7 +62,7 @@ export default function WorkspaceApp() {
   const current = TABS.find((t) => t.id === tab);
   return (
     <div className="flex h-full bg-obsidian text-zinc-100">
-      <aside className="flex w-[248px] shrink-0 flex-col border-r border-hairline bg-panel">
+      <aside className="glass-strong flex w-[248px] shrink-0 flex-col border-r">
         <div className="flex items-center gap-3 px-4 pb-5 pt-5">
           <span className="grid size-7 place-items-center rounded-[8px] bg-gradient-to-br from-ai-violet-strong to-smo-primary text-white shadow-[0_0_16px_-4px_var(--color-ai-violet)]">
             <ShieldCheck size={15} />
@@ -105,7 +105,7 @@ export default function WorkspaceApp() {
               <button
                 key={p.id}
                 onClick={() => void select(p.id)}
-                className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-colors duration-150 ${on ? "bg-raised" : "hover:bg-raised/60"}`}
+                className={`group flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left transition-all duration-150 ${on ? "bg-ai-violet/10 ring-1 ring-inset ring-ai-violet/25" : "hover:bg-white/[0.04] hover:translate-x-[2px]"}`}
               >
                 <span className={`mt-[7px] size-1.5 shrink-0 rounded-full transition-colors ${on ? "bg-ai-violet shadow-[0_0_8px_0_var(--color-ai-violet)]" : "bg-zinc-700 group-hover:bg-zinc-500"}`} />
                 <span className="min-w-0">
@@ -129,7 +129,7 @@ export default function WorkspaceApp() {
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-hairline px-8">
+        <header className="glass-strong flex h-12 shrink-0 items-center gap-3 border-b px-8">
           {current && <current.icon size={16} className="text-mute" />}
           <h1 className="text-[13.5px] font-medium text-zinc-50">{current?.label}</h1>
           {detail && (
