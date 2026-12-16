@@ -22,6 +22,8 @@ pub enum Action {
     TypeAnswer,
     /// Toggle self-mute (candidate mic drained before VAD/STT).
     ToggleMute,
+    /// End the live session and land in the workspace (Mode A).
+    ExitToWorkspace,
     Reset,
     /// Held down: show the HUD until release.  Routed directly to `peek`, not through the session.
     Peek,
@@ -42,6 +44,7 @@ const BINDINGS: &[(&str, Action)] = &[
     ("Ctrl+Shift+C", Action::Hud("copy_answer")),
     ("Ctrl+Shift+V", Action::TypeAnswer),
     ("Ctrl+Shift+M", Action::ToggleMute),
+    ("Ctrl+Shift+W", Action::ExitToWorkspace),
     ("Ctrl+Shift+A", Action::Hud("toggle_solve")),
     ("Ctrl+Shift+N", Action::Hud("toggle_notices")),
     ("Alt+Shift+ArrowUp", Action::Hud("scroll_up")),
@@ -70,6 +73,7 @@ const FALLBACKS: &[(&str, &str)] = &[
     ("Ctrl+Shift+C", "Ctrl+Alt+C"),
     ("Ctrl+Shift+V", "Ctrl+Alt+V"),
     ("Ctrl+Shift+M", "Ctrl+Alt+M"),
+    ("Ctrl+Shift+W", "Ctrl+Alt+W"),
     ("Ctrl+Shift+A", "Ctrl+Alt+A"),
     ("Ctrl+Shift+N", "Ctrl+Alt+N"),
     ("Alt+Shift+ArrowUp", "Ctrl+Alt+Shift+ArrowUp"),
@@ -104,6 +108,7 @@ fn table_action(a: Action) -> Option<&'static str> {
         Action::Hud("toggle_solve") => Some("solve"),
         Action::Hud("toggle_notices") => Some("notices"),
         Action::ToggleMute => Some("mute"),
+        Action::ExitToWorkspace => Some("exit"),
         _ => None,
     }
 }

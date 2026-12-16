@@ -292,14 +292,29 @@ pub fn truncate(s: &str, max: usize) -> &str {
 
 /// Hybrid retrieval with local query embedding (falls back to BM25 if the embedder is unavailable).
 pub async fn retrieve(state: &AppState, project_id: &str, query: &str, top_k: usize) -> anyhow::Result<(Vec<SearchHit>, f64, f64)> {
+    retrieve_inner(state, Some(project_id.to_string()), query, top_k).await
+}
+
+/// Cross-project retrieval over every indexed repo (Mode B multi-bound context).
+pub async fn retrieve_all(state: &AppState, query: &str, top_k: usize) -> anyhow::Result<(Vec<SearchHit>, f64, f64)> {
+    retrieve_inner(state, None, query, top_k).await
+}
+
+async fn retrieve_inner(state: &AppState, project_id: Option<String>, query: &str, top_k: usize) -> anyhow::Result<(Vec<SearchHit>, f64, f64)> {
     let t0 = std::time::Instant::now();
     let e = state.embedder.clone();
     let q = query.to_string();
     let emb = tokio::task::spawn_blocking(move || e.embed_one(&q)).await?.ok();
     let embed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = std::time::Instant::now();
-    let (pid, q) = (project_id.to_string(), query.to_string());
-    let hits = state.db.call(move |c| hybrid_rag::search(c, &pid, &q, emb.as_deref(), SearchMode::Hybrid, top_k)).await?;
+    let q = query.to_string();
+    let hits = state
+        .db
+        .call(move |c| match &project_id {
+            Some(pid) => hybrid_rag::search(c, pid, &q, emb.as_deref(), SearchMode::Hybrid, top_k),
+            None => hybrid_rag::search_all(c, &q, emb.as_deref(), SearchMode::Hybrid, top_k),
+        })
+        .await?;
     Ok((hits, embed_ms, t1.elapsed().as_secs_f64() * 1000.0))
 }
 
@@ -335,8 +350,10 @@ pub async fn ask_request(state: &AppState, project_id: Option<&str>, question: &
 pub fn format_hits(hits: &[SearchHit], max_chars: usize) -> String {
     let mut out = String::new();
     for h in hits {
+        let proj = if h.project_name.is_empty() { String::new() } else { format!("[{}] ", h.project_name) };
         let block = format!(
-            "### {}:{}-{} {}\n```\n{}\n```\n",
+            "### {}{}:{}-{} {}\n```\n{}\n```\n",
+            proj,
             h.file_path,
             h.start_line,
             h.end_line,
@@ -589,4 +606,25 @@ pub async fn freeze_brief(state: &AppState, project_id: &str) -> anyhow::Result<
     let (pid, b2, h2) = (project_id.to_string(), brief.clone(), hash.clone());
     state.db.call(move |c| repo::set_brief(c, &pid, &b2, &h2)).await?;
     Ok((brief, hash))
+}
+
+/// Multi-project brief for Mode B: every indexed repo's brief, budget-split, under a
+/// projects index header. Lets the overlay answer about any repo without pre-selection;
+/// per-question grounding still comes from cross-project retrieval (`retrieve_all`).
+pub async fn freeze_multi_brief(state: &AppState) -> anyhow::Result<(String, String)> {
+    let projects = state.db.call(|c| repo::list(c)).await?;
+    if projects.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let per = (8000 / projects.len()).max(500);
+    let mut b = format!(
+        "# Projects Index — all {} indexed repos\nAnswer from the relevant project's section and cite as project:path:line. If the question names a repo that is not listed, say it is not indexed.\n",
+        projects.len()
+    );
+    for p in &projects {
+        let (brief, _) = freeze_brief(state, &p.id).await.unwrap_or_default();
+        b.push_str(&format!("\n## {} ({} chunks)\n{}\n", p.name, p.chunk_count, truncate(&brief, per)));
+    }
+    let hash = ast_chunker::sha256_hex(&b);
+    Ok((b, hash))
 }

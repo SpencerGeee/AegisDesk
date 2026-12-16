@@ -13,6 +13,7 @@ export const KEYS: [string, string][] = [
   ["Ctrl ⇧ C", "Copy answer"],
   ["Ctrl ⇧ V", "Type answer"],
   ["Ctrl ⇧ M", "Mute mic"],
+  ["Ctrl ⇧ W", "Exit to workspace"],
   ["Ctrl ⇧ A", "Auto-solve"],
   ["Alt `", "Peek (hold)"],
   ["Ctrl ⇧ S", "Vision"],

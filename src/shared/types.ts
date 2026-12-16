@@ -28,6 +28,7 @@ export interface IndexProgress { project_id: string; phase: string; done: number
 export interface SearchHit {
   rowid: number; chunk_uid: string; source_type: string; file_path: string; symbol_name: string | null;
   start_line: number; end_line: number; content: string; score: number;
+  project_id?: string; project_name?: string;
 }
 export interface AuditFinding {
   severity: "blocker" | "major" | "minor" | "nit"; category: string; file: string; line: number | null;

@@ -152,6 +152,8 @@ mod tests {
             end_line: 1,
             content: String::new(),
             score: 0.0,
+            project_id: String::new(),
+            project_name: String::new(),
         };
         let (r, rr, n) = score(&[hit("x.rs"), hit("src/db/hybrid_rag.rs")], &["hybrid_rag".into()]);
         assert_eq!(r, 1.0);

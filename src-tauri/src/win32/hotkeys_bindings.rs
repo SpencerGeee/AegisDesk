@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn shipped_table_parses_with_expected_actions() {
         let t = builtin_table();
-        for a in ["peek", "copy", "solve", "notices", "hide"] {
+        for a in ["peek", "copy", "solve", "notices", "hide", "mute", "exit"] {
             assert!(t.contains_key(a), "bindings.toml missing [{a}]");
             assert!(!t[a].candidates().is_empty());
         }
