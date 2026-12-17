@@ -251,24 +251,84 @@ pub fn zen() -> ProviderConfig {
     }
 }
 
-/// Providers that hit a quota/rate limit are skipped until this instant, so a dead free tier
-/// costs one fast failure instead of retry sleeps on every answer.
-static COOLDOWN: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+/// Providers that hit a quota/rate limit (or an upstream ban) are skipped until
+/// an expiry, so a dead tier costs one fast failure instead of retry sleeps on
+/// every answer. Persisted to `provider_cooldowns.json` in the app data dir:
+/// without persistence every app restart re-pays the banned-provider attempts
+/// on the first solve (~25-35s measured) before re-learning to skip them.
+static COOLDOWN: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+static COOLDOWN_LOADED: std::sync::Once = std::sync::Once::new();
+
+fn cooldowns_file() -> std::path::PathBuf {
+    crate::state::app_data_dir().join("provider_cooldowns.json")
+}
+
+fn cooldowns_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Parse persisted cooldowns, dropping expired entries. Pure (unit-tested).
+fn parse_cooldowns(text: &str, now_ms: i64) -> Vec<(String, i64)> {
+    let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text) else {
+        return vec![];
+    };
+    map.into_iter()
+        .filter_map(|(label, v)| v.as_i64().filter(|until| *until > now_ms).map(|until| (label, until)))
+        .collect()
+}
+
+fn ensure_cooldowns_loaded() {
+    COOLDOWN_LOADED.call_once(|| {
+        if let Ok(text) = std::fs::read_to_string(cooldowns_file()) {
+            let loaded = parse_cooldowns(&text, cooldowns_now_ms());
+            if let Ok(mut c) = COOLDOWN.lock() {
+                for entry in loaded {
+                    if !c.iter().any(|(l, _)| *l == entry.0) {
+                        c.push(entry);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn persist_cooldowns() {
+    let snapshot: Vec<(String, i64)> = COOLDOWN.lock().map(|c| c.clone()).unwrap_or_default();
+    let now = cooldowns_now_ms();
+    let map: serde_json::Map<String, serde_json::Value> = snapshot
+        .into_iter()
+        .filter(|(_, until)| *until > now)
+        .map(|(label, until)| (label, serde_json::json!(until)))
+        .collect();
+    let file = cooldowns_file();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::json!(map).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
+}
 
 fn cooling(label: &str) -> bool {
-    COOLDOWN.lock().map(|c| c.iter().any(|(l, until)| l == label && *until > std::time::Instant::now())).unwrap_or(false)
+    ensure_cooldowns_loaded();
+    let now = cooldowns_now_ms();
+    COOLDOWN.lock().map(|c| c.iter().any(|(l, until)| l == label && *until > now)).unwrap_or(false)
 }
 
 fn cool(label: &str, secs: u64) {
+    ensure_cooldowns_loaded();
     if let Ok(mut c) = COOLDOWN.lock() {
         c.retain(|(l, _)| l != label);
-        c.push((label.into(), std::time::Instant::now() + Duration::from_secs(secs)));
+        c.push((label.into(), cooldowns_now_ms() + (secs as i64) * 1000));
     }
+    persist_cooldowns();
 }
 
 /// Labels currently skipped for quota, for the UI.
 pub fn cooling_labels() -> Vec<String> {
-    let now = std::time::Instant::now();
+    ensure_cooldowns_loaded();
+    let now = cooldowns_now_ms();
     COOLDOWN.lock().map(|c| c.iter().filter(|(_, u)| *u > now).map(|(l, _)| l.clone()).collect()).unwrap_or_default()
 }
 
@@ -534,6 +594,13 @@ mod tests {
         let mut ms = vec!["kr/claude-haiku-4.5", "agy/gemini-3-flash", "kr/claude-sonnet-4.5", "kr/claude-opus-4.5"];
         ms.sort_by_key(|m| solve_rank(m));
         assert_eq!(ms, vec!["kr/claude-sonnet-4.5", "kr/claude-opus-4.5", "kr/claude-haiku-4.5", "agy/gemini-3-flash"]);
+    }
+
+    #[test]
+    fn parse_cooldowns_drops_expired_and_garbage() {
+        let v = parse_cooldowns(r#"{"banned": 9999999999999, "stale": 1000, "bad": "x"}"#, 1_700_000_000_000);
+        assert_eq!(v, vec![("banned".to_string(), 9_999_999_999_999)]);
+        assert!(parse_cooldowns("not json", 0).is_empty());
     }
 
     #[test]

@@ -812,6 +812,45 @@ fn clean_ocr_for_solve(text: &str) -> String {
         .join("\n")
 }
 
+/// Extract the authoritative stub function name from OCR text. Vision models
+/// misread long camelCase names off screenshots (observed: `countRespinse…`
+/// for `countResponseTimeRegressions`, and title-derived names where the stub
+/// differs from the problem title). Windows OCR reads the editor stub comment
+/// reliably, so pin its extracted name into the prompt verbatim.
+fn stub_signature_hint(text: &str) -> Option<String> {
+    let is_ident = |s: &str| {
+        s.len() >= 3
+            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // "Complete the '<name>' function below" / "the '<name>' function …"
+    for marker in ["' function below", "' function"] {
+        if let Some(idx) = text.find(marker) {
+            if let Some(open) = text[..idx].rfind('\'') {
+                let name = &text[open + 1..idx];
+                if is_ident(name) && name.len() >= 6 {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    // Signature line: `<type> <name>(` at line start (C/Java/C#/Go) or `def <name>(`.
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(paren) = t.find('(') else { continue };
+        let before = &t[..paren];
+        let ident: String = before.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>().chars().rev().collect();
+        let head = before.trim_start();
+        let typed = ["int ", "void", "long", "double", "bool", "char", "float", "def ", "func ", "public", "private", "static", "unsigned"]
+            .iter()
+            .any(|k| head.starts_with(k));
+        if typed && is_ident(&ident) {
+            return Some(ident);
+        }
+    }
+    None
+}
+
 /// Heuristic for the manual vision hotkey: is the current screen a coding
 /// problem (route to the precise solve path) or a general screen (spoken
 /// vision answer)? Mirrors the frontend questionScore idea, server-side.
@@ -1011,12 +1050,23 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         .unwrap_or_default();
     let screen_for_prompt = if is_solve_vision { clean_ocr_for_solve(&screen.text) } else { screen.text.clone() };
     let web_section = if web_text.is_empty() { String::new() } else { format!("\n\n## Web search (fresh)\n{web_text}") };
+    // Pin the OCR-read stub name: vision misreads long identifiers, OCR of the
+    // editor comment does not. The model must copy this name character-exact.
+    let stub_section = if is_solve_vision {
+        match stub_signature_hint(&screen.text) {
+            Some(name) => format!("\n\n## Stub signature (authoritative, from OCR)\nThe function to complete is named exactly `{name}`. Use exactly this name — do not rename or respell it."),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
     let user = format!(
-        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}\n\n## Retrieved project context\n{}{}\n\n## Question\n{}",
+        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}{}\n\n## Retrieved project context\n{}{}\n\n## Question\n{}",
         if earlier.is_empty() { "(none)" } else { &earlier },
         recent(30),
         screen.window_title,
         crate::workspace::engine::truncate(&screen_for_prompt, if is_solve_vision { 8000 } else { 2000 }),
+        stub_section,
         if hits.is_empty() { "(none)".to_string() } else { crate::workspace::engine::format_hits(&hits, 7000) },
         web_section,
         q
@@ -1456,6 +1506,17 @@ mod tests {
         assert!(!out.contains("New Tab"));
         assert!(out.contains("maximum subarray"));
         assert!(out.contains("Input:"));
+    }
+
+    #[test]
+    fn stub_hint_reads_editor_comment_and_signature() {
+        // The real HackerRank Prep Kit stub (OCR-proven): title-derived names are wrong.
+        assert_eq!(
+            stub_signature_hint("Complete the 'countResponseTimeRegressions' function below.\nint countResponseTimeRegressions(int responseTimes_count, int* responseTimes) {"),
+            Some("countResponseTimeRegressions".to_string())
+        );
+        assert_eq!(stub_signature_hint("def maxSumOneDeletion(arr):"), Some("maxSumOneDeletion".to_string()));
+        assert_eq!(stub_signature_hint("just some prose without code"), None);
     }
 
     #[test]
