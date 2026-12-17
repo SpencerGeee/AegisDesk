@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errText, useEvent } from "../../shared/ipc";
 import { useWorkspace } from "../../shared/stores/workspace";
 import type { GhRepo, GitProgress } from "../../shared/types";
-import { Button, Empty, inputCls, InlineError, Panel, Progress } from "./ui";
+import { Badge, Button, Empty, inputCls, InlineError, Panel, Progress } from "./ui";
 
 /** Repo path inside AegisDesk's GitHub cache → "owner/name", else null. */
 export const cachedRepo = (path: string | null | undefined) => {
@@ -12,7 +12,7 @@ export const cachedRepo = (path: string | null | undefined) => {
 };
 
 export default function GitHubRepoPicker() {
-  const { setError } = useWorkspace();
+  const { setError, projects } = useWorkspace();
   const [login, setLogin] = useState<string | null | undefined>(undefined);
   const [repos, setRepos] = useState<GhRepo[]>([]);
   const [q, setQ] = useState("");
@@ -64,20 +64,25 @@ export default function GitHubRepoPicker() {
             <input className={`${inputCls} w-full pl-8`} value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${repos.length} repositories…`} aria-label="Search repositories" />
           </div>
           <ul className="flex max-h-72 flex-col overflow-y-auto scroll-thin">
-            {shown.map((r) => (
+            {shown.map((r) => {
+              const indexed = projects.some((p) => cachedRepo(p.repo_path) === r.full_name);
+              return (
               <li key={r.full_name} className="flex items-center gap-2 border-t border-hairline py-2 first:border-t-0">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 truncate text-[12.5px] text-zinc-100">
                     {r.private && <Lock size={11} className="shrink-0 text-mute" />}
                     {r.full_name}
+                    {indexed && <Badge tone="ok" dot>Indexed</Badge>}
+                    {r.fork && <Badge>fork</Badge>}
                   </div>
                   {r.description && <div className="truncate text-[11.5px] text-mute">{r.description}</div>}
                 </div>
                 <Button size="sm" disabled={!!busy} onClick={() => index(r)}>
-                  {busy === r.full_name ? "Indexing…" : "Index"}
+                  {busy === r.full_name ? "Indexing…" : indexed ? "Sync + re-index" : "Index"}
                 </Button>
               </li>
-            ))}
+              );
+            })}
           </ul>
           {busy && (
             <Progress

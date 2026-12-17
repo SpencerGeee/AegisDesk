@@ -66,7 +66,17 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
   }, [s.done, s.error, s.text, s.sources, handleId, answer]);
 
   const old = view !== null ? past[view] : null;
-  const full = old ? old.text : s.text;
+
+  // Persistence: a new stream resets to empty until its first token (which can
+  // be seconds away). Keep the last finished/on-screen answer rendered until
+  // the new stream produces text, so speaking never blanks the card.
+  const heldRef = useRef<{ handleId: string | null; question: string; text: string; sources: typeof s.sources }>({ handleId: null, question: "", text: "", sources: [] });
+  useEffect(() => {
+    if (!old && s.text) heldRef.current = { handleId, question: answer?.question ?? "", text: s.text, sources: s.sources };
+  }, [s.text, s.sources, handleId, answer, old]);
+  const held = !old && !s.text && !s.done && !s.error && heldRef.current.text && heldRef.current.handleId !== handleId ? heldRef.current : null;
+
+  const full = old ? old.text : s.text || held?.text || "";
 
   // Grace window after an answer settles, so a spoken answer stays readable while you say it.
   // Keyed on `typing` too: a long type run that outlasts the window restarts it, so the HUD
@@ -159,10 +169,10 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
 
   if (!answer && !past.length) return null;
 
-  const question = old?.question ?? answer?.question ?? "";
-  const sources = old ? old.sources : s.sources;
-  const cites = [...new Set([...extractCitations(full), ...(old?.citations ?? answer?.citations ?? []).slice(0, 4)])];
-  const streaming = !old && !s.done && !s.error;
+  const question = old?.question ?? (held ? held.question : answer?.question ?? "");
+  const sources = old ? old.sources : s.sources.length ? s.sources : held?.sources ?? [];
+  const cites = [...new Set([...extractCitations(full), ...(old?.citations ?? (held ? [] : answer?.citations ?? [])).slice(0, 4)])];
+  const streaming = !old && !s.done && !s.error && !held;
   const liveSlot = past.length - (past.at(-1)?.handleId === handleId ? 1 : 0);
   const pos = view ?? liveSlot;
   const total = Math.max(liveSlot + (answer ? 1 : 0), past.length);
@@ -193,6 +203,7 @@ export default function AnswerStreamCard({ cap = 2600, holdPeek = false }: { cap
           </span>
         )}
       </div>
+      {held && <div className="mb-1.5 text-[10px] font-medium uppercase tracking-[0.08em] text-zinc-500">Previous answer · new one loading…</div>}
       <div
         id="hud-answer"
         className={`prose-hud max-h-[340px] overflow-y-auto scroll-thin text-[14px] leading-[1.55] text-ink ${streaming && full ? "caret-blink" : ""}`}

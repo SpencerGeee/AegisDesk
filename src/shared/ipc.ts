@@ -35,7 +35,7 @@ export const api = {
     invoke<T.StealthStatus>("overlay_set_stealth_opts", opts),
   setMuted: (muted: boolean) => invoke<boolean>("overlay_set_muted", { muted }),
   overlayStatus: () => invoke<T.OverlayStatus>("overlay_get_status"),
-  triggerAnswer: (trigger: "manual_audio" | "vision_shot" | "ocr_only" | "typed", promptOverride?: string) =>
+  triggerAnswer: (trigger: "manual_audio" | "vision_shot" | "solve_vision" | "ocr_only" | "typed", promptOverride?: string) =>
     invoke<string>("overlay_trigger_answer", { trigger, promptOverride }),
   setTyping: (on: boolean) => invoke<void>("overlay_set_typing", { on }),
   resetSession: () => invoke<void>("overlay_reset"),
@@ -48,6 +48,7 @@ export const api = {
   githubSetToken: (token: string) => invoke<string>("github_set_token", { token }),
   githubRepos: () => invoke<T.GhRepo[]>("github_repos"),
   githubClone: (fullName: string, branch: string) => invoke<string>("github_clone", { fullName, branch }),
+  githubAutoIndex: () => invoke<number>("github_auto_index"),
   setAutoAnswer: (on: boolean) => invoke<void>("overlay_set_auto_answer", { on }),
   forceOcr: () => invoke<void>("overlay_force_ocr"),
   exportTranscript: (sessionId: string, format: "md" | "json") => invoke<string>("session_export_transcript", { sessionId, format }),
@@ -80,6 +81,7 @@ export interface EventMap {
   "artifacts:changed": string;
   "projects:changed": string;
   "git:progress": T.GitProgress;
+  "github:auto": T.GitHubAutoProgress;
   "hud:command": "focus_ask" | "scroll_up" | "scroll_down" | "prev" | "next" | "reset" | "copy_answer" | "type_answer" | "toggle_solve" | "toggle_notices";
   "app:error": string;
 }

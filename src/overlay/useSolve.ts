@@ -6,6 +6,10 @@ const MIN_SCORE = 3;
 const COOLDOWN_MS = 6000;
 const DEDUPE_MS = 90_000;
 const SIMILARITY = 0.72;
+/** Page-load settle: fire only after the OCR text stops changing for this long,
+ *  so a still-loading problem page (spinner, half-rendered statement) does not
+ *  burn the 90 s dedupe window on a partial read. */
+const SETTLE_MS = 1800;
 
 const CUE = /\b(what|why|how|which|when|where|who|explain|describe|define|write|implement|complete|solve|calculate|compute|given|select|choose|list|compare|difference|output|predict|prove|determine|identify|summari[sz]e)\b/gi;
 const IMPERATIVE = /^(write|implement|create|build|add|fix|refactor|explain|describe|list|define|calculate|compute|solve|complete|select|choose|compare|summari[sz]e|convert|find|determine|identify)\b/i;
@@ -61,13 +65,31 @@ export function useSolve({ enabled, onFire }: SolveOptions) {
   const [fires, setFires] = useState(0);
   const fired = useRef<Fired[]>([]);
   const lastAt = useRef(0);
+  const pending = useRef<{ text: string; tokens: Set<string>; timer: ReturnType<typeof setTimeout> } | null>(null);
   const cb = useRef(onFire);
   cb.current = onFire;
 
+  const clearPending = useCallback(() => {
+    if (pending.current) clearTimeout(pending.current.timer);
+    pending.current = null;
+  }, []);
+
   const reset = useCallback(() => {
+    clearPending();
     fired.current = [];
     lastAt.current = 0;
     setLastScore(0);
+  }, [clearPending]);
+
+  const fireNow = useCallback((text: string, tokens: Set<string>) => {
+    const now = Date.now();
+    if (now - lastAt.current < COOLDOWN_MS) return;
+    fired.current = fired.current.filter((f) => now - f.at < DEDUPE_MS);
+    if (fired.current.some((f) => overlap(f.tokens, tokens) >= SIMILARITY)) return;
+    fired.current.push({ at: now, tokens });
+    lastAt.current = now;
+    setFires((n) => n + 1);
+    cb.current(text);
   }, []);
 
   const observe = useCallback(
@@ -81,19 +103,21 @@ export function useSolve({ enabled, onFire }: SolveOptions) {
       setLastScore(score);
       if (score < MIN_SCORE) return;
 
-      const now = Date.now();
-      if (now - lastAt.current < COOLDOWN_MS) return;
-
+      // Settle debounce: (re)schedule the fire 1.8 s out; a materially new
+      // text replaces the pending candidate, a similar one just extends the
+      // settle with the fuller/latest read. Cooldown/dedupe re-checked at fire.
       const tokens = words(text);
-      fired.current = fired.current.filter((f) => now - f.at < DEDUPE_MS);
-      if (fired.current.some((f) => overlap(f.tokens, tokens) >= SIMILARITY)) return;
-
-      fired.current.push({ at: now, tokens });
-      lastAt.current = now;
-      setFires((n) => n + 1);
-      cb.current(text);
+      if (pending.current) clearTimeout(pending.current.timer);
+      pending.current = {
+        text,
+        tokens,
+        timer: setTimeout(() => {
+          pending.current = null;
+          fireNow(text, tokens);
+        }, SETTLE_MS),
+      };
     },
-    [enabled],
+    [enabled, fireNow],
   );
 
   // Disabling clears history so re-arming on the same question can fire again.

@@ -52,11 +52,10 @@ struct CreateResult {
     stats: engine::IndexStats,
 }
 
-#[tauri::command]
-async fn project_create_and_index(app: AppHandle, state: State<'_, AppState>, name: String, repo_path: Option<String>, rubric_paths: Vec<String>) -> CmdResult<CreateResult> {
+async fn create_or_reindex(app: &AppHandle, state: &AppState, name: String, repo_path: Option<String>, rubric_paths: Vec<String>) -> anyhow::Result<CreateResult> {
     if let Some(p) = &repo_path {
         if !PathBuf::from(p).is_dir() {
-            return Err(format!("repository path not found: {p}"));
+            anyhow::bail!("repository path not found: {p}");
         }
     }
     let rp = repo_path.clone();
@@ -67,12 +66,16 @@ async fn project_create_and_index(app: AppHandle, state: State<'_, AppState>, na
             Some(id) => Ok(id),
             None => repo::create_project(c, &name, rp.as_deref()),
         })
-        .await
-        .cmd()?;
+        .await?;
     let _ = app.emit("projects:changed", &pid); // sidebar shows it immediately, before indexing ends
-    let stats = engine::index_project(&app, &pid, &rubric_paths).await.cmd()?;
-    let project = state.db.call(move |c| repo::summary(c, &pid)).await.cmd()?;
+    let stats = engine::index_project(app, &pid, &rubric_paths).await?;
+    let project = state.db.call(move |c| repo::summary(c, &pid)).await?;
     Ok(CreateResult { project, stats })
+}
+
+#[tauri::command]
+async fn project_create_and_index(app: AppHandle, state: State<'_, AppState>, name: String, repo_path: Option<String>, rubric_paths: Vec<String>) -> CmdResult<CreateResult> {
+    create_or_reindex(&app, &state, name, repo_path, rubric_paths).await.cmd()
 }
 
 #[tauri::command]
@@ -271,9 +274,10 @@ async fn overlay_trigger_answer(app: AppHandle, trigger: String, prompt_override
     let t = match trigger.as_str() {
         "manual_audio" => "manual_hotkey",
         "vision_shot" => "vision_shot",
+        "solve_vision" => "solve_vision",
         "ocr_only" => "ocr_only",
         "typed" if prompt_override.as_deref().is_some_and(|p| !p.trim().is_empty()) => "typed",
-        _ => return Err("trigger must be manual_audio|vision_shot|ocr_only|typed (typed needs text)".into()),
+        _ => return Err("trigger must be manual_audio|vision_shot|solve_vision|ocr_only|typed (typed needs text)".into()),
     };
     session::answer(&app, t, prompt_override, None, None, None).await.cmd()
 }
@@ -361,21 +365,27 @@ async fn store_github(state: &AppState, tok: zeroize::Zeroizing<String>) -> anyh
 }
 
 #[tauri::command]
-async fn github_device_wait(state: State<'_, AppState>, code: github::DeviceCode) -> CmdResult<String> {
+async fn github_device_wait(app: AppHandle, state: State<'_, AppState>, code: github::DeviceCode) -> CmdResult<String> {
     let cid = state.settings().await.github_client_id;
     let tok = github::device_wait(&cid, &code).await.cmd()?;
-    store_github(&state, tok).await.cmd()
+    let login = store_github(&state, tok).await.cmd()?;
+    let _ = github_auto_index_inner(&app, &state).await; // background; never fail sign-in over it
+    Ok(login)
 }
 
 #[tauri::command]
-async fn github_import_gh(state: State<'_, AppState>) -> CmdResult<String> {
+async fn github_import_gh(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
     let tok = tokio::task::spawn_blocking(github::gh_cli_token).await.map_err(|e| e.to_string())?.cmd()?;
-    store_github(&state, tok).await.cmd()
+    let login = store_github(&state, tok).await.cmd()?;
+    let _ = github_auto_index_inner(&app, &state).await;
+    Ok(login)
 }
 
 #[tauri::command]
-async fn github_set_token(state: State<'_, AppState>, token: String) -> CmdResult<String> {
-    store_github(&state, zeroize::Zeroizing::new(token.trim().to_string())).await.cmd()
+async fn github_set_token(app: AppHandle, state: State<'_, AppState>, token: String) -> CmdResult<String> {
+    let login = store_github(&state, zeroize::Zeroizing::new(token.trim().to_string())).await.cmd()?;
+    let _ = github_auto_index_inner(&app, &state).await;
+    Ok(login)
 }
 
 #[tauri::command]
@@ -404,6 +414,95 @@ async fn github_clone(app: AppHandle, state: State<'_, AppState>, full_name: Str
     .map_err(|e| e.to_string())?
     .map(|p| p.to_string_lossy().to_string())
     .cmd()
+}
+
+static GH_AUTO_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Queue background clone+index for every own, non-fork repo (sequential, one
+/// at a time). Already-indexed repos with chunks are skipped. Emits
+/// `github:auto` {repo, phase, message} per transition for the sidebar.
+/// Returns how many repos were queued. Safe to call repeatedly: concurrent
+/// calls are no-ops while a run is active.
+async fn github_auto_index_inner(app: &AppHandle, state: &AppState) -> CmdResult<usize> {
+    use std::sync::atomic::Ordering;
+    if GH_AUTO_RUNNING.swap(true, Ordering::SeqCst) {
+        return Ok(0);
+    }
+    let tok = match github::token(state.auth.as_ref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            GH_AUTO_RUNNING.store(false, Ordering::SeqCst);
+            return Err(format!("{e:#}"));
+        }
+    };
+    let repos = match github::repos(&tok).await {
+        Ok(r) => r,
+        Err(e) => {
+            GH_AUTO_RUNNING.store(false, Ordering::SeqCst);
+            return Err(format!("{e:#}"));
+        }
+    };
+    let scope = github::auto_index_scope(&repos);
+    let queued = scope.len();
+    let app2 = app.clone();
+    let tok_s = tok.to_string();
+    tauri::async_runtime::spawn(async move {
+        let emit = |repo: &str, phase: &str, message: &str| {
+            let _ = app2.emit("github:auto", serde_json::json!({"repo": repo, "phase": phase, "message": message}));
+        };
+        for r in &scope {
+            emit(&r.full_name, "queued", "Waiting to index");
+            let state = app2.state::<AppState>();
+            let dir = github::clone_dir(&r.full_name);
+            let dir_s = dir.to_string_lossy().to_string();
+            // Already a project with indexed chunks → skip the clone entirely.
+            let indexed = {
+                let d = dir_s.clone();
+                state.db.call(move |c| match repo::find_by_repo(c, &d)? {
+                    Some(pid) => Ok(repo::summary(c, &pid).map(|s| s.chunk_count > 0).unwrap_or(false)),
+                    None => Ok(false),
+                }).await.unwrap_or(false)
+            };
+            if indexed {
+                emit(&r.full_name, "done", "Already indexed");
+                continue;
+            }
+            emit(&r.full_name, "cloning", "Cloning latest commit");
+            let name = r.full_name.clone();
+            let branch = r.default_branch.clone();
+            let tok_c = tok_s.clone();
+            let app_c = app2.clone();
+            let cloned = tokio::task::spawn_blocking(move || {
+                let last = std::sync::Mutex::new(std::time::Instant::now());
+                github::clone_or_sync(&name, &branch, &tok_c, |got, total| {
+                    if let Ok(mut l) = last.lock() {
+                        if l.elapsed() >= std::time::Duration::from_millis(250) || got == total {
+                            *l = std::time::Instant::now();
+                            let _ = app_c.emit("git:progress", serde_json::json!({"repo": name, "received": got, "total": total}));
+                        }
+                    }
+                }).map(|p| p.to_string_lossy().to_string())
+            }).await;
+            let path = match cloned {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => { emit(&r.full_name, "error", &format!("Clone failed: {e}")); continue; }
+                Err(e) => { emit(&r.full_name, "error", &format!("Clone task failed: {e}")); continue; }
+            };
+            emit(&r.full_name, "indexing", "Indexing chunks");
+            let proj_name = r.full_name.split('/').nth(1).unwrap_or(&r.full_name).to_string();
+            match create_or_reindex(&app2, &state, proj_name, Some(path), vec![]).await {
+                Ok(_) => emit(&r.full_name, "done", "Indexed"),
+                Err(e) => emit(&r.full_name, "error", &format!("Index failed: {e:#}")),
+            }
+        }
+        GH_AUTO_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok(queued)
+}
+
+#[tauri::command]
+async fn github_auto_index(app: AppHandle, state: State<'_, AppState>) -> CmdResult<usize> {
+    github_auto_index_inner(&app, &state).await
 }
 
 #[derive(Serialize)]
@@ -771,6 +870,7 @@ pub fn run() {
             github_set_token,
             github_repos,
             github_clone,
+            github_auto_index,
             overlay_set_auto_answer,
             overlay_set_muted,
             overlay_force_ocr,

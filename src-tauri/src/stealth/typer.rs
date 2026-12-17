@@ -35,7 +35,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, SetCursorPos,
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, PostThreadMessageW, SetCursorPos, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT,
+    WM_SYSKEYDOWN,
 };
 
 static ABORT: AtomicBool = AtomicBool::new(false);
@@ -122,6 +125,92 @@ pub struct Report {
     pub reason: Option<String>,
 }
 
+/// Tag stamped into `dwExtraInfo` on every event this typer injects, so the
+/// swallow hook below can tell its own keystrokes from the operator's hands.
+const TYPER_MAGIC: usize = 0x4145_4731; // "AEG1"
+const VK_ESCAPE_K: u32 = 0x1B;
+const VK_V_K: u32 = 0x56;
+const VK_CONTROL_K: u32 = 0x11;
+const VK_SHIFT_CODE: u32 = 0x10;
+
+/// Pure swallow decision (unit-tested): our own injected events always pass;
+/// Esc / Ctrl+Shift+V abort the run and are eaten; everything else from a
+/// human hand is eaten while a run is active.
+fn swallow_decision(dw_extra: usize, vk: u32, is_down: bool, ctrl: bool, shift: bool) -> (bool, bool) {
+    if dw_extra == TYPER_MAGIC {
+        return (false, false); // (swallow, abort)
+    }
+    let abort = is_down && (vk == VK_ESCAPE_K || (ctrl && shift && vk == VK_V_K));
+    (true, abort)
+}
+
+unsafe extern "system" fn swallow_proc(code: i32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    if code < 0 {
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+    let s = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    let is_down = wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize;
+    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL_K as i32) } < 0;
+    let shift = unsafe { GetAsyncKeyState(VK_SHIFT_CODE as i32) } < 0;
+    let (swallow, abort) = swallow_decision(s.dwExtraInfo, s.vkCode, is_down, ctrl, shift);
+    if abort {
+        ABORT.store(true, Ordering::SeqCst);
+    }
+    if swallow {
+        return windows::Win32::Foundation::LRESULT(1);
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Low-level keyboard hook installed only for the duration of a typing run.
+/// While active, the operator's own keystrokes are eaten (the document gets
+/// only typer text — the mic-gesture cover still looks like typing), and
+/// Esc / Ctrl+Shift+V aborts the run and hands control straight back.
+/// Always removed when the guard drops. LL hooks need a pumping thread, so
+/// the hook lives on its own thread fed by `WM_QUIT` on drop.
+struct SwallowGuard {
+    thread: Option<std::thread::JoinHandle<()>>,
+    tid: u32,
+}
+
+impl SwallowGuard {
+    fn install() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let thread = std::thread::spawn(move || {
+            let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(swallow_proc), None, 0) } {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = tx.send(0);
+                    return;
+                }
+            };
+            let _ = tx.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                if msg.message == WM_QUIT {
+                    break;
+                }
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg) };
+                unsafe { windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg) };
+            }
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        });
+        let tid = rx.recv_timeout(Duration::from_millis(500)).unwrap_or(0);
+        Self { thread: Some(thread), tid }
+    }
+}
+
+impl Drop for SwallowGuard {
+    fn drop(&mut self) {
+        if self.tid != 0 {
+            let _ = unsafe { PostThreadMessageW(self.tid, WM_QUIT, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 const VK_SHIFT_K: VIRTUAL_KEY = VIRTUAL_KEY(0x10);
 const VK_CTRL_K: VIRTUAL_KEY = VIRTUAL_KEY(0x11);
 const SCAN_SHIFT: u16 = 0x2A;
@@ -169,7 +258,7 @@ fn key_ev(vk: VIRTUAL_KEY, scan: u16, up: bool, ext: bool) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: TYPER_MAGIC,
             },
         },
     }
@@ -188,7 +277,7 @@ fn unicode_ev(c: char, up: bool) -> INPUT {
                 wScan: c as u16,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: TYPER_MAGIC,
             },
         },
     }
@@ -659,6 +748,12 @@ fn type_inner(
     }
     check_uipi(target)?;
 
+    // Swallow the operator's own keys for the whole run (see SwallowGuard):
+    // their keystrokes never land in the document mid-run, and Esc /
+    // Ctrl+Shift+V aborts + returns control instantly. Dropped on every
+    // return path below, so the hook can never outlive the run.
+    let _swallow = SwallowGuard::install();
+
     let mut tid = 0u32;
     unsafe { GetWindowThreadProcessId(target, Some(&mut tid)) };
     let layout = unsafe { GetKeyboardLayout(tid) };
@@ -1096,6 +1191,22 @@ mod tests {
         assert!(paren.1, ") needs Shift on en-US");
         let digit = resolve('1', layout).expect("1 resolves");
         assert!(!digit.1, "digit 1 must not need Shift");
+    }
+
+    #[test]
+    fn swallow_hook_passes_own_events_and_eats_human_keys() {
+        // Our own injected keystrokes pass untouched (down and up).
+        assert_eq!(swallow_decision(TYPER_MAGIC, 0x41, true, false, false), (false, false));
+        assert_eq!(swallow_decision(TYPER_MAGIC, 0x41, false, false, false), (false, false));
+        // Human keys are eaten; Esc and Ctrl+Shift+V also abort.
+        assert_eq!(swallow_decision(0, 0x41, true, false, false), (true, false));
+        assert_eq!(swallow_decision(0, 0x41, false, false, false), (true, false));
+        assert_eq!(swallow_decision(0, VK_ESCAPE_K, true, false, false), (true, true));
+        assert_eq!(swallow_decision(0, VK_V_K, true, true, true), (true, true));
+        // Ctrl+V without Shift is an ordinary key: eaten, but no abort.
+        assert_eq!(swallow_decision(0, VK_V_K, true, true, false), (true, false));
+        // Esc key-up must not re-abort (run already ended / hook removing).
+        assert_eq!(swallow_decision(0, VK_ESCAPE_K, false, false, false), (true, false));
     }
 
     #[test]

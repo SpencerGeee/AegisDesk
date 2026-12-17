@@ -68,6 +68,14 @@ export default function RepoRubricIngest() {
     <div className="grid grid-cols-1 gap-5 xl:grid-cols-[380px_1fr]">
       <div className="flex flex-col gap-5">
         <Panel title="New project" description="Index a repository and its grading rubric into one searchable context.">
+          <div className="mb-4 grid grid-cols-3 gap-2 text-center">
+            {[["1", "Repository"], ["2", "Rubric"], ["3", "Index"]].map(([n, label], i) => (
+              <div key={label} className={`rounded-[10px] border px-2 py-2 ${i === 0 ? "border-accent/30 bg-accent/[0.07]" : "border-hairline bg-white/[0.02]"}`}>
+                <div className={`tnum text-[13px] font-semibold ${i === 0 ? "text-accent" : "text-zinc-400"}`}>{n}</div>
+                <div className="text-[10.5px] uppercase tracking-[0.07em] text-mute">{label}</div>
+              </div>
+            ))}
+          </div>
           <div className="flex flex-col gap-4">
             <Field label="Name">
               <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="payments-service take-home" />
@@ -141,12 +149,24 @@ export default function RepoRubricIngest() {
               }
             >
               {busy && progress && <div className="mb-4"><Progress value={progress.total ? (100 * progress.done) / progress.total : null} label={`${progress.phase} · ${progress.message}`} /></div>}
-              <p className="mb-3 truncate font-mono text-[12px] text-zinc-400">{detail.project.repo_path ?? "Rubric-only project (no repository)"}</p>
-              <div className="flex flex-wrap gap-2">
-                {detail.project.git_head_sha && <Badge tone="accent"><span className="font-mono">HEAD {detail.project.git_head_sha.slice(0, 10)}</span></Badge>}
-                <Badge>{detail.project.chunk_count.toLocaleString()} chunks</Badge>
-                <Badge>{detail.project.criteria_count} criteria</Badge>
-                {detail.project.has_brief && <Badge tone="ok" dot>Brief frozen</Badge>}
+              <p className="mb-4 truncate font-mono text-[12px] text-zinc-400">{detail.project.repo_path ?? "Rubric-only project (no repository)"}</p>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-[12px] border border-hairline bg-black/25 px-3.5 py-3">
+                  <div className="tnum text-[19px] font-semibold leading-none text-zinc-50">{detail.project.chunk_count.toLocaleString()}</div>
+                  <div className="mt-1.5 text-[10.5px] uppercase tracking-[0.07em] text-mute">Chunks indexed</div>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-black/25 px-3.5 py-3">
+                  <div className="tnum text-[19px] font-semibold leading-none text-zinc-50">{detail.project.criteria_count}</div>
+                  <div className="mt-1.5 text-[10.5px] uppercase tracking-[0.07em] text-mute">Rubric criteria</div>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-black/25 px-3.5 py-3">
+                  <div className="tnum truncate font-mono text-[15px] font-semibold leading-[19px] text-accent">{detail.project.git_head_sha ? detail.project.git_head_sha.slice(0, 10) : "—"}</div>
+                  <div className="mt-1.5 text-[10.5px] uppercase tracking-[0.07em] text-mute">Git HEAD</div>
+                </div>
+                <div className={`rounded-[12px] border px-3.5 py-3 ${detail.project.has_brief ? "border-ok/25 bg-ok/[0.06]" : "border-hairline bg-black/25"}`}>
+                  <div className={`flex items-center gap-1.5 text-[13px] font-semibold leading-[19px] ${detail.project.has_brief ? "text-ok" : "text-zinc-400"}`}>{detail.project.has_brief && <CheckCircle2 size={14} />}{detail.project.has_brief ? "Frozen" : "Not frozen"}</div>
+                  <div className="mt-1.5 text-[10.5px] uppercase tracking-[0.07em] text-mute">Project brief</div>
+                </div>
               </div>
             </Panel>
             <CriteriaTable criteria={detail.criteria} onChange={refreshDetail} />

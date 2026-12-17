@@ -45,7 +45,7 @@ export default function GitHubPanel({ settings, setSettings, save }: { settings:
   return (
     <Panel
       title="GitHub"
-      description="Sign in to index your repositories straight from GitHub. Repos are shallow-cloned into AegisDesk's own cache; the token stays in Credential Manager."
+      description="Sign in and your own non-fork repositories auto-clone + index in the background (sidebar shows live status). Repos are shallow-cloned into AegisDesk's own cache; the token stays in Credential Manager."
       actions={<Github size={16} className="text-mute" />}
     >
       {status?.login ? (

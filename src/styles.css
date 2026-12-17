@@ -3,33 +3,34 @@
 @import "tailwindcss";
 
 @theme {
-  /* Graphite + ember: warm neutrals, one accent used sparingly. */
-  --color-obsidian: #141210;
-  --color-panel: #1a1816;
-  --color-raised: #211f1c;
-  --color-hairline: rgb(236 231 224 / 0.08);
-  --color-hairline-strong: rgb(236 231 224 / 0.15);
-  --color-ink: #ece7e0;
-  --color-mute: #9a938a; /* ≥5:1 on obsidian/panel — secondary text + placeholders */
-  --color-accent: #e2703a;
-  --color-accent-hover: #ea8352;
-  --color-on-accent: #1c0f07;
-  --color-ok: #8db083;
-  --color-warn: #d9a55b;
-  --color-err: #d2645a;
-  --color-err-soft: #e6a39b;
-  /* Tailwind zinc re-tinted warm so every existing zinc-* class follows the palette. */
-  --color-zinc-50: #f7f4ef;
-  --color-zinc-100: #ece7e0;
-  --color-zinc-200: #dad4cb;
-  --color-zinc-300: #c2bbb1;
-  --color-zinc-400: #a39c92;
-  --color-zinc-500: #7d776f;
-  --color-zinc-600: #5e5952;
-  --color-zinc-700: #433f3a;
-  --color-zinc-800: #2c2925;
-  --color-zinc-900: #1e1c19;
-  --color-zinc-950: #141210;
+  /* Cool graphite + electric blue (Smog-derived): blue-black surfaces, one vivid
+     primary used sparingly, violet reserved for AI/live states. */
+  --color-obsidian: #0b0d12;
+  --color-panel: #10131a;
+  --color-raised: #171b26;
+  --color-hairline: rgb(255 255 255 / 0.07);
+  --color-hairline-strong: rgb(255 255 255 / 0.14);
+  --color-ink: #f2f4f8;
+  --color-mute: #98a0ae; /* ≥5:1 on obsidian/panel — secondary text + placeholders */
+  --color-accent: #7aa2ff;
+  --color-accent-hover: #97b4ff;
+  --color-on-accent: #ffffff;
+  --color-ok: #34d399;
+  --color-warn: #e8b25c;
+  --color-err: #f26d6d;
+  --color-err-soft: #f5a3a3;
+  /* Tailwind zinc re-tinted cool so every existing zinc-* class follows the palette. */
+  --color-zinc-50: #f5f7fb;
+  --color-zinc-100: #e8ebf2;
+  --color-zinc-200: #d3d8e2;
+  --color-zinc-300: #b6bdcb;
+  --color-zinc-400: #9aa3b5;
+  --color-zinc-500: #7c8598;
+  --color-zinc-600: #5b6376;
+  --color-zinc-700: #3d4356;
+  --color-zinc-800: #272c3c;
+  --color-zinc-900: #1a1e2a;
+  --color-zinc-950: #0b0d12;
   --font-sans: "Geist Variable", "Segoe UI Variable", system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", "Cascadia Code", Consolas, monospace;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
@@ -70,8 +71,9 @@
        panels have something to refract. Workspace only in effect (HUD is its
        own window/entry and does not use this gradient). */
     background:
-      radial-gradient(1100px 620px at 88% -12%, oklch(62.078% .20567 259.002 / 0.09), transparent 62%),
-      radial-gradient(900px 560px at -12% 112%, oklch(78% .11 195 / 0.05), transparent 60%),
+      radial-gradient(1100px 620px at 88% -12%, oklch(62.078% .20567 259.002 / 0.14), transparent 62%),
+      radial-gradient(900px 560px at -12% 112%, oklch(70% .14 295 / 0.09), transparent 60%),
+      radial-gradient(700px 500px at 55% 115%, oklch(78% .11 195 / 0.05), transparent 60%),
       var(--color-obsidian);
     background-attachment: fixed;
   }
@@ -94,19 +96,19 @@
 /* Glass surface (Smog-style): translucent panel over the ambient wash with a
    hairline edge + inset top highlight; depth from refraction, not drop shadow. */
 .surface {
-  background: rgb(255 255 255 / 0.035);
+  background: linear-gradient(165deg, rgb(255 255 255 / 0.055), rgb(255 255 255 / 0.018) 55%, rgb(255 255 255 / 0.03));
   backdrop-filter: blur(14px) saturate(1.5);
   -webkit-backdrop-filter: blur(14px) saturate(1.5);
-  border: 1px solid rgb(236 231 224 / 0.09);
-  box-shadow: inset 0 1px 0 0 rgb(255 255 255 / 0.06), 0 18px 40px -28px rgb(0 0 0 / 0.75);
+  border: 1px solid rgb(255 255 255 / 0.09);
+  box-shadow: inset 0 1px 0 0 rgb(255 255 255 / 0.07), inset 0 -1px 0 0 rgb(0 0 0 / 0.25), 0 22px 48px -30px rgb(0 0 0 / 0.85);
 }
 
 /* Stronger glass for chrome (sidebar, menus, sticky headers). */
 .glass-strong {
-  background: rgb(18 16 22 / 0.72);
+  background: rgb(13 16 24 / 0.78);
   backdrop-filter: blur(22px) saturate(1.6);
   -webkit-backdrop-filter: blur(22px) saturate(1.6);
-  border-color: rgb(236 231 224 / 0.09);
+  border-color: rgb(255 255 255 / 0.09);
 }
 
 .field {
@@ -144,22 +146,22 @@
 .prose-hud ol { margin: 0.2em 0 0.6em 1.2em; list-style: decimal; }
 .prose-hud li::marker { color: var(--color-mute); }
 .prose-hud strong { color: var(--color-zinc-50); font-weight: 600; }
-.prose-hud code { font-family: var(--font-mono); font-size: 0.86em; color: var(--color-accent); background: rgb(226 112 58 / 0.08); padding: 0.1em 0.35em; border-radius: 4px; }
+.prose-hud code { font-family: var(--font-mono); font-size: 0.86em; color: var(--color-accent); background: rgb(122 162 255 / 0.12); padding: 0.1em 0.35em; border-radius: 4px; }
 .prose-hud pre { background: rgb(0 0 0 / 0.45); border: 1px solid var(--color-hairline); padding: 0.7em 0.9em; border-radius: 10px; overflow-x: auto; margin: 0.4em 0 0.8em; }
 .prose-hud pre code { color: var(--color-ink); background: none; padding: 0; }
 .prose-hud h1, .prose-hud h2, .prose-hud h3 { font-weight: 600; margin: 1em 0 0.35em; color: var(--color-zinc-50); }
 .prose-hud h1 { font-size: 1.2em; } .prose-hud h2 { font-size: 1.1em; } .prose-hud h3 { font-size: 1em; }
-.prose-hud a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(226 112 58 / 0.4); }
+.prose-hud a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(122 162 255 / 0.45); }
 .prose-hud blockquote { border: 1px solid var(--color-hairline); background: rgb(255 255 255 / 0.02); border-radius: 8px; padding: 0.4em 0.8em; color: var(--color-zinc-300); }
 .prose-hud table { border-collapse: collapse; margin: 0.4em 0 0.8em; }
 .prose-hud td, .prose-hud th { border: 1px solid var(--color-hairline); padding: 4px 8px; }
 .prose-hud th { background: rgb(255 255 255 / 0.03); font-weight: 500; }
 
-/* HUD surface (warm graphite, no backdrop blur: blur re-samples the desktop on every repaint). */
+/* HUD surface (cool graphite, no backdrop blur: blur re-samples the desktop on every repaint). */
 .hud-surface {
-  background: rgb(30 28 25 / var(--hud-opacity, 0.92));
-  border: 1px solid rgb(236 231 224 / 0.1);
-  box-shadow: 0 12px 32px -14px rgb(0 0 0 / 0.6);
+  background: rgb(16 19 27 / var(--hud-opacity, 0.92));
+  border: 1px solid rgb(255 255 255 / 0.1);
+  box-shadow: 0 12px 32px -14px rgb(0 0 0 / 0.65);
 }
 
 /* Code blocks need to be legible at HUD scale and must not blow out the card. */

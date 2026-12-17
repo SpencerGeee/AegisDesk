@@ -3,7 +3,7 @@ import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { AlertTriangle } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api, useEvent } from "../shared/ipc";
-import { readSolve, setPeek, stylePrompt, triggerAnswer, writeSolve } from "../shared/live-actions";
+import { readSolve, setPeek, SOLVE_VISION_PROMPT, stylePrompt, triggerAnswer, writeSolve } from "../shared/live-actions";
 import { useLive } from "../shared/stores/live";
 import AnswerStreamCard, { KEYS } from "./components/AnswerStreamCard";
 import AskBar from "./components/AskBar";
@@ -80,9 +80,16 @@ export default function OverlayApp() {
   const fire = useCallback(
     (text: string) => {
       peekIfNeeded();
-      void triggerAnswer("ocr_only", stylePrompt(style, text.slice(0, preset.maxChars)));
+      // Coding presets solve from the screenshot (vision), not a truncated OCR
+      // slice: the old 1500-char OCR cut dropped constraints/examples below
+      // the fold, which produced confidently wrong solutions.
+      if (preset.style === "code") {
+        void triggerAnswer("solve_vision", SOLVE_VISION_PROMPT);
+      } else {
+        void triggerAnswer("ocr_only", stylePrompt(style, text.slice(0, preset.maxChars)));
+      }
     },
-    [peekIfNeeded, style, preset.maxChars],
+    [peekIfNeeded, style, preset.maxChars, preset.style],
   );
   const { observe: observeSolve } = useSolve({ enabled: solve, onFire: fire });
 

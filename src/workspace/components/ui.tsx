@@ -10,7 +10,7 @@ export const spring = { type: "spring", stiffness: 420, damping: 32 } as const;
 
 export function Panel({ title, description, actions, children, className = "" }: { title?: ReactNode; description?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={`surface rounded-[16px] p-5 ${className}`}>
+    <section className={`surface rounded-[18px] p-5 ${className}`}>
       {(title || actions) && (
         <header className="mb-4 flex items-start justify-between gap-4">
           <div className="min-w-0">

@@ -768,6 +768,12 @@ direct answer, then 2-4 bullets with concrete specifics (design decision, trade-
 libraries, system design, current versions or news), answer from live web search and your own knowledge and name the source site. \
 Keep it under 140 words. Markdown.";
 
+const SOLVE_PROMPT: &str = "You are solving the coding problem shown in the screenshot (supplemented by OCR text). \
+Read the FULL problem statement, every constraint, all examples (input/output/explanation) and the stub signature/language before answering. \
+Output ONLY the complete runnable solution in a single fenced code block in the stub's language, exactly matching the required function/class signature. \
+No prose before or after the code, no placeholder stubs, no truncated logic. If it is multiple choice, give the letter first, then one line why. \
+If part of the problem is cut off or unreadable, solve from what is visible and keep the solution signature-compatible.";
+
 /// Build the prompt from transcript, screen OCR, (optional) vision snapshot and RAG, then stream it to the HUD.
 pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<String>, question: Option<String>, speech_end: Option<Instant>, stt_ms: Option<f64>) -> anyhow::Result<String> {
     let t_trigger = Instant::now();
@@ -842,9 +848,15 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     }
     let screen = rt.screen.read().map(|s| s.clone()).unwrap_or_default();
 
+    // Coding-platform solves are grounded on the screenshot only: project RAG
+    // against an external problem statement retrieves irrelevant chunks and
+    // poisons the answer, so `solve_vision` skips RAG (and the frozen brief).
+    let is_solve_vision = trigger == "solve_vision";
+    let is_vision = is_solve_vision || trigger == "vision_shot";
+
     // RAG (bound mode only): speculative L1 cache hit or fresh hybrid search.
     let (mut hits, mut embed_ms, mut search_ms): (Vec<SearchHit>, Option<f64>, Option<f64>) = (vec![], None, None);
-    if rt.session.project_id.is_some() || rt.session.mode == "bound" {
+    if !is_solve_vision && (rt.session.project_id.is_some() || rt.session.mode == "bound") {
         if let Some(cached) = rt.spec.get(&q) {
             hits = cached;
             embed_ms = Some(0.0);
@@ -864,12 +876,14 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     }
 
     let mut attachments = vec![];
-    if trigger == "vision_shot" {
+    if is_vision {
         let overlay = state.overlay_hwnd.load(Ordering::Relaxed);
         let shot = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
             let (hwnd, title) = screen_ocr::foreground().filter(|f| f.0 != overlay).unwrap_or((0, "Screen".into()));
             let frame = screen_ocr::capture(hwnd)?;
-            Ok((title, screen_ocr::webp_base64(&frame, 1280)?))
+            // 1600px wide: at 1280 the constraints/examples text is too small
+            // for the vision model to read reliably (wrong-answer root cause).
+            Ok((title, screen_ocr::webp_base64(&frame, 1600)?))
         })
         .await??;
         let (sid, title) = (rt.session.id.clone(), shot.0.clone());
@@ -886,9 +900,14 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         attachments.push(MediaAttachment { mime_type: "image/webp".into(), base64_data: shot.1 });
     }
 
-    let mut messages = vec![ChatMessage::system(LIVE_PROMPT, true)];
-    if let Some(b) = &rt.brief {
-        messages.push(ChatMessage::system(b.clone(), true)); // frozen, prompt-cached prefix
+    // Solve runs get a coding-solve system prompt and NO project brief: the
+    // brief (own-repo walkthrough posture, <140 words) actively fights a
+    // complete-code answer for an external problem page.
+    let mut messages = vec![ChatMessage::system(if is_solve_vision { SOLVE_PROMPT } else { LIVE_PROMPT }, true)];
+    if !is_solve_vision {
+        if let Some(b) = &rt.brief {
+            messages.push(ChatMessage::system(b.clone(), true)); // frozen, prompt-cached prefix
+        }
     }
     let earlier = rt
         .qa
@@ -907,13 +926,14 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         if earlier.is_empty() { "(none)" } else { &earlier },
         recent(30),
         screen.window_title,
-        crate::workspace::engine::truncate(&screen.text, 3000),
+        crate::workspace::engine::truncate(&screen.text, if is_solve_vision { 8000 } else { 3000 }),
         if hits.is_empty() { "(none)".to_string() } else { crate::workspace::engine::format_hits(&hits, 12_000) },
         q
     );
     messages.push(ChatMessage { role: "user".into(), content: user, cache_control: false, attachments: attachments.clone() });
-    let web_query = state.settings().await.web_search.then(|| crate::llm::web::WebQuery::from_question(&q, false));
-    let req = CompletionRequest { model: String::new(), messages, temperature: 0.3, max_tokens: 600, json_schema: None, web_query };
+    // Web search on a solve instruction ("solve the problem in the screenshot") finds nothing useful and costs TTFT.
+    let web_query = if is_solve_vision { None } else { state.settings().await.web_search.then(|| crate::llm::web::WebQuery::from_question(&q, false)) };
+    let req = CompletionRequest { model: String::new(), messages, temperature: if is_solve_vision { 0.2 } else { 0.3 }, max_tokens: if is_solve_vision { 1200 } else { 600 }, json_schema: None, web_query };
 
     let session_id = rt.session.id.clone();
     let project_id = rt.session.project_id.clone();

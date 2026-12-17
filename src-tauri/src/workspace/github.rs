@@ -25,6 +25,10 @@ pub struct GhRepo {
     pub private: bool,
     pub description: Option<String>,
     pub pushed_at: Option<String>,
+    /// Forks are excluded from background auto-index (manual picker only).
+    pub fork: bool,
+    /// True when the authenticated user owns the repo (auto-index scope).
+    pub is_owner: bool,
 }
 
 pub async fn token(auth: &dyn AuthCredentialProvider) -> anyhow::Result<Zeroizing<String>> {
@@ -106,6 +110,7 @@ pub async fn user(tok: &str) -> anyhow::Result<String> {
 
 /// Repos the user can read, most recently pushed first (up to 300).
 pub async fn repos(tok: &str) -> anyhow::Result<Vec<GhRepo>> {
+    let login = user(tok).await.unwrap_or_default();
     let mut out = vec![];
     for page in 1..=3 {
         let url = format!("{API}/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator,organization_member");
@@ -117,12 +122,21 @@ pub async fn repos(tok: &str) -> anyhow::Result<Vec<GhRepo>> {
             private: r["private"].as_bool().unwrap_or(false),
             description: r["description"].as_str().map(Into::into),
             pushed_at: r["pushed_at"].as_str().map(Into::into),
+            fork: r["fork"].as_bool().unwrap_or(false),
+            is_owner: !login.is_empty() && r["owner"]["login"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(&login)),
         }));
         if n < 100 {
             break;
         }
     }
     Ok(out)
+}
+
+/// Background auto-index scope: the user's own, non-fork repos only.
+/// Collaborator/org/fork repos stay manual-only (picker) so a large account
+/// cannot silently queue hundreds of clones on connect.
+pub fn auto_index_scope(repos: &[GhRepo]) -> Vec<GhRepo> {
+    repos.iter().filter(|r| r.is_owner && !r.fork).cloned().collect()
 }
 
 fn valid_name(full: &str) -> bool {
@@ -176,6 +190,23 @@ pub fn clone_or_sync(full_name: &str, branch: &str, tok: &str, progress: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_index_scope_is_own_non_forks_only() {
+        let mk = |name: &str, fork: bool, owner: bool| GhRepo {
+            full_name: name.into(), default_branch: "main".into(), private: false,
+            description: None, pushed_at: None, fork, is_owner: owner,
+        };
+        let repos = vec![
+            mk("me/alpha", false, true),
+            mk("me/forked", true, true),
+            mk("org/tool", false, false),
+            mk("other/lib", false, false),
+        ];
+        let scoped = auto_index_scope(&repos);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].full_name, "me/alpha");
+    }
 
     #[test]
     fn rejects_path_tricks() {

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type * as T from "./types";
 
-export type AnswerTrigger = "manual_audio" | "vision_shot" | "ocr_only";
+export type AnswerTrigger = "manual_audio" | "vision_shot" | "solve_vision" | "ocr_only";
 export type AnswerStyle = "spoken" | "code" | "typed" | "prose";
 
 /**
@@ -84,6 +84,10 @@ export const STYLE_PROMPT: Record<AnswerStyle, string> = {
 export function stylePrompt(style: AnswerStyle, screen: string): string {
   return `${STYLE_PROMPT[style]}\n\nScreen text:\n${screen.slice(0, 2500)}`;
 }
+
+/** Vision-first solve instruction (coding presets): the screenshot is the problem source of truth. */
+export const SOLVE_VISION_PROMPT =
+  "Solve the coding problem shown in the screenshot. Read the full statement, constraints, examples and stub signature in the image; use the OCR text only as a supplement. Output only the complete runnable solution in the stub's language.";
 
 /** Legacy single-prompt solve text, kept for any caller still importing it. */
 export const SOLVE_PROMPT =

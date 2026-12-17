@@ -116,5 +116,6 @@ export interface ZenModel { id: string; name: string; free: boolean }
 export interface FreeLlmModel { id: string }
 export interface GithubStatus { login: string | null; client_id_set: boolean }
 export interface DeviceCode { device_code: string; user_code: string; verification_uri: string; interval: number; expires_in: number }
-export interface GhRepo { full_name: string; default_branch: string; private: boolean; description: string | null; pushed_at: string | null }
+export interface GhRepo { full_name: string; default_branch: string; private: boolean; description: string | null; pushed_at: string | null; fork: boolean; is_owner: boolean }
 export interface GitProgress { repo: string; received: number; total: number }
+export interface GitHubAutoProgress { repo: string; phase: "queued" | "cloning" | "indexing" | "done" | "error"; message: string }
