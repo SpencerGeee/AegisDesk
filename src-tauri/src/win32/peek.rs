@@ -18,6 +18,19 @@ const IDLE_HIDE_MS: u64 = 8_000;
 static APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Session-liveness for the resurrect guard. An atomic, NOT a try_lock on the
+/// session mutex: the old guard fell back to "live" whenever the lock was
+/// contended — which is exactly during close() — so the frontend's 4s peek
+/// re-arm could resurrect a just-closed HUD and leave it stuck on screen.
+/// Set true at launch, false as the FIRST step of close().
+static SESSION_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_session_live(on: bool) {
+    SESSION_LIVE.store(on, Ordering::SeqCst);
+    if !on {
+        set(false);
+    }
+}
 
 fn app_slot() -> &'static Mutex<Option<AppHandle>> {
     APP.get_or_init(|| Mutex::new(None))
@@ -41,19 +54,7 @@ pub fn set(on: bool) {
         // No live session (after close/exit): never resurrect the overlay. The
         // frontend peek re-arm (answer card, every 4s) would otherwise re-show a
         // closed session's HUD within seconds of exiting to the workspace.
-        let live = app_slot()
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|app| {
-                app.state::<crate::state::AppState>()
-                    .live
-                    .try_lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(true)
-            })
-            .unwrap_or(false);
-        if !live {
+        if !SESSION_LIVE.load(Ordering::SeqCst) {
             return;
         }
         if VISIBLE.load(Ordering::SeqCst) {

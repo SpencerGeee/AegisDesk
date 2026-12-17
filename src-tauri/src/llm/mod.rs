@@ -391,12 +391,19 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
         Some(w) => !w.urls.is_empty() || (w.deep && web::has_premium(auth).await),
         None => false,
     };
-    // Cooling providers go last instead of first: still a chance if everything else is down.
+    // Cooling providers go last: still a chance if everything else is down.
+    // Precise (solve) ranking applies WITHIN each group only — sorting the
+    // whole list by rank would resurrect cooled/banned providers to the front
+    // (observed: banned Kiro sonnet/haiku retried on every solve, +20s TTFT).
     let enabled: Vec<&ProviderConfig> = chain.iter().filter(|c| c.enabled).collect();
-    let mut ordered: Vec<&ProviderConfig> = enabled.iter().filter(|c| !cooling(&c.label)).chain(enabled.iter().filter(|c| cooling(&c.label))).copied().collect();
+    let mut hot: Vec<&ProviderConfig> = enabled.iter().filter(|c| !cooling(&c.label)).copied().collect();
+    let mut cold: Vec<&ProviderConfig> = enabled.iter().filter(|c| cooling(&c.label)).copied().collect();
     if precise && need_vision {
-        ordered.sort_by_key(|c| solve_rank(&c.model)); // stable: chain order breaks ties
+        hot.sort_by_key(|c| solve_rank(&c.model)); // stable: chain order breaks ties
+        cold.sort_by_key(|c| solve_rank(&c.model));
     }
+    hot.extend(cold);
+    let ordered = hot;
     for cfg in ordered {
         if started.elapsed() > FAILOVER_BUDGET {
             errors.push(format!("failover budget exhausted after {}s", started.elapsed().as_secs()));
@@ -444,9 +451,11 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
                 Err(e) => {
                     // 401/403 = dead/banned upstream credential (e.g. OmniRoute Kiro
                     // connection banned): bench it hard and move on NOW — retrying
-                    // just re-hammers the ban and stacks seconds onto TTFT.
+                    // just re-hammers the ban and stacks seconds onto TTFT. An
+                    // explicit ban/suspension stays benched for an hour.
                     if let Some(h) = e.downcast_ref::<HttpError>().filter(|h| h.status == 401 || h.status == 403) {
-                        cool(&cfg.label, 300);
+                        let banned = ["banned", "suspend"].iter().any(|k| h.body.to_lowercase().contains(k));
+                        cool(&cfg.label, if banned { 3600 } else { 300 });
                         errors.push(format!("{}: auth rejected (HTTP {})", cfg.label, h.status));
                         break;
                     }

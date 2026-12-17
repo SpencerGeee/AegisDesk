@@ -547,6 +547,7 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     }
     emit_status(app, &status);
     *state.live.lock().await = Some(rt);
+    crate::win32::peek::set_session_live(true);
     Ok(session)
 }
 
@@ -778,6 +779,7 @@ const SOLVE_PROMPT: &str = "You are solving the coding problem shown in the scre
 Read the FULL problem statement, every constraint, all examples (input/output/explanation) and the stub signature/language before answering. \
 Before writing the code, silently re-read the image and verify your planned solution against EVERY example shown; if it fails one, fix the approach first. \
 Respect the constraints (large N means O(n log n) or better), edge cases (empty input, duplicates, negatives, overflow) and index bases. \
+Copy the function/class NAME and signature EXACTLY as shown in the stub (character for character — the OCR supplement contains the same stub text; match it, do not invent a plausible name). \
 Output ONLY the complete runnable solution in a single fenced code block in the stub's language, exactly matching the required function/class signature. \
 No prose before or after the code, no placeholder stubs, no truncated logic. If it is multiple choice, give the letter first, then one line why. \
 If part of the problem is cut off or unreadable, solve from what is visible and keep the solution signature-compatible.";
@@ -955,10 +957,17 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         // Solves get 1920px (dense constraint/example text); manual shots 1600px.
         // At 1280 the small text is illegible to the vision model (wrong-answer root cause).
         let cap_w = if is_solve_vision { 1920 } else { 1600 };
-        let shot = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+        let shot = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Vec<String>)> {
             let (hwnd, title) = screen_ocr::foreground().filter(|f| f.0 != overlay).unwrap_or((0, "Screen".into()));
             let frame = screen_ocr::capture(hwnd)?;
-            Ok((title, screen_ocr::webp_base64(&frame, cap_w)?))
+            let mut shots = vec![screen_ocr::webp_base64(&frame, cap_w)?];
+            if is_solve_vision {
+                // Second attachment: native-res left-pane crop (problem + stub).
+                if let Ok(crop) = screen_ocr::webp_base64_left_crop(&frame, 0.55, 1600) {
+                    shots.push(crop);
+                }
+            }
+            Ok((title, shots))
         })
         .await??;
         let (sid, title) = (rt.session.id.clone(), shot.0.clone());
@@ -972,7 +981,9 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
                 Ok(())
             })
             .await;
-        attachments.push(MediaAttachment { mime_type: "image/webp".into(), base64_data: shot.1 });
+        for b64 in shot.1 {
+            attachments.push(MediaAttachment { mime_type: "image/jpeg".into(), base64_data: b64 });
+        }
     }
 
     // Solve runs get a coding-solve system prompt and NO project brief: the
@@ -1092,6 +1103,13 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
 }
 
 pub async fn close(app: &AppHandle) -> anyhow::Result<Option<String>> {
+    // Hide FIRST (before any teardown): the HUD must vanish the instant the
+    // operator exits, not after inject/capture teardown finishes. This also
+    // disarms the peek resurrect guard before the session slot is taken.
+    crate::win32::peek::set_session_live(false);
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+    }
     let state = app.state::<AppState>();
     let Some(rt) = state.live.lock().await.take() else { return Ok(None) };
     crate::stealth::typer::abort();
@@ -1375,6 +1393,11 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                     // End the live session and land in Mode A (workspace beats tray here:
                     // the operator asked to go back to project context, not to idle).
                     let _ = close(&app).await;
+                    // Belt-and-braces: nothing may leave the HUD pill on screen.
+                    crate::win32::peek::set_session_live(false);
+                    if let Some(w) = app.get_webview_window("overlay") {
+                        let _ = w.hide();
+                    }
                     if let Some(w) = app.get_webview_window("workspace") {
                         let _ = w.show();
                         let _ = w.unminimize();

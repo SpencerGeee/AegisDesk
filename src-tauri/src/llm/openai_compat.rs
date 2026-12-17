@@ -13,9 +13,14 @@ pub struct OpenAiCompat {
 impl OpenAiCompat {
     pub fn new(base: &str, key: Option<Zeroizing<String>>) -> Self {
         let base = base.trim_end_matches('/');
-        // Local routers answer or 429 in well under a second when healthy; a hang
-        // there is queueing, so fail over fast instead of burning the full bound.
-        let first_byte = if base.contains("127.0.0.1") || base.contains("localhost") {
+        // Local dead-endpoints (FreeLLMAPI/Ollama down) refuse instantly; when
+        // they accept but stall it's queueing — fail over fast at 8s. OmniRoute
+        // (:20128) is a GATEWAY to slow upstreams (agy/Kiro queue 10-20s before
+        // headers): the 8s bound aborted healthy-but-slow streams and cascaded
+        // (~25-32s TTFT measured). Gateway gets the full remote bound.
+        let first_byte = if base.contains(":20128") {
+            FIRST_BYTE_TIMEOUT
+        } else if base.contains("127.0.0.1") || base.contains("localhost") {
             Duration::from_secs(8)
         } else {
             FIRST_BYTE_TIMEOUT

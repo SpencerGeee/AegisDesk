@@ -66,7 +66,7 @@ rand = "0.8" # stealth::typer pacing
 hound = "3.5"
 ort = { version = "=2.0.0-rc.9", default-features = false, features = ["download-binaries"] }
 ort-sys = { version = "=2.0.0-rc.9", default-features = false } # pin: rc.9 ort needs matching sys crate
-image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg"] }
 whisper-rs = { version = "0.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]

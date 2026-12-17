@@ -151,7 +151,10 @@ export default function OverlayApp() {
 
   useEvent("stealth:status", setStealth);
   useEvent("hook:status", setHook);
-  useEvent("session:status", setStatus);
+  useEvent("session:status", (s) => {
+    setStatus(s);
+    if (!s.session) void setPeek(false);
+  });
   useEvent("stt:transcript", onTranscript);
   useEvent("screen:context", (ctx) => {
     setScreen(ctx);

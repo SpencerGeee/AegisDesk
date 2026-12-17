@@ -134,15 +134,37 @@ pub fn ocr(f: &Frame) -> anyhow::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// WebP (lossless — the pure-Rust encoder has no quality knob) base64, downscaled to `max_width`.
-pub fn webp_base64(f: &Frame, max_width: u32) -> anyhow::Result<String> {
-    let mut img = DynamicImage::ImageRgba8(to_rgba(f));
-    if img.width() > max_width {
-        img = img.resize(max_width, u32::MAX, FilterType::Triangle);
-    }
+/// JPEG q82 base64: lossy WebP of a photo-like screenshot runs 5-20× the
+/// bytes of q82 JPEG, and every byte is upload + vision-ingest latency on the
+/// critical path (measured solves at 25s+ with lossless). q82 is visually
+/// transparent for screen text at these sizes.
+fn encode_shot(img: DynamicImage, max_width: u32) -> anyhow::Result<String> {
+    let img = if img.width() > max_width {
+        img.resize(max_width, u32::MAX, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = img.to_rgb8();
     let mut out = std::io::Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut out, image::ImageFormat::WebP)?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+    enc.encode_image(&rgb)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))
+}
+
+/// Screenshot base64 (JPEG q82), downscaled to `max_width`.
+pub fn webp_base64(f: &Frame, max_width: u32) -> anyhow::Result<String> {
+    encode_shot(DynamicImage::ImageRgba8(to_rgba(f)), max_width)
+}
+
+/// Left-pane crop (x in 0..frac of width), WebP base64 at native resolution
+/// capped by `max_width`. Coding platforms put the problem statement+stub in
+/// the left pane; at full-window scale that text is too small for the vision
+/// model to read the exact stub signature (observed: invented function name).
+pub fn webp_base64_left_crop(f: &Frame, frac: f32, max_width: u32) -> anyhow::Result<String> {
+    let img = DynamicImage::ImageRgba8(to_rgba(f));
+    let w = ((f.width as f32 * frac) as u32).max(1).min(f.width);
+    let cropped = img.crop_imm(0, 0, w, f.height);
+    encode_shot(cropped, max_width)
 }
 
 #[cfg(test)]
