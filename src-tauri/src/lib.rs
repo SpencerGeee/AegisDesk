@@ -416,6 +416,45 @@ async fn github_clone(app: AppHandle, state: State<'_, AppState>, full_name: Str
     .cmd()
 }
 
+/// Local-router watchdog (startup + session launch): the chain's head is the
+/// loopback OmniRoute daemon, but nothing keeps it alive — if it dies (sleep,
+/// crash, reboot), every answer cascades through dead entries and the tool
+/// appears frozen exactly when needed. If 127.0.0.1:20128 is unreachable and
+/// the npm-global `omniroute` shim exists, (re)start it loopback-bound.
+async fn ensure_omniroute() {
+    use std::net::TcpStream;
+    let up = tokio::task::spawn_blocking(|| TcpStream::connect_timeout(&"127.0.0.1:20128".parse().unwrap(), std::time::Duration::from_millis(700)).is_ok())
+        .await
+        .unwrap_or(false);
+    if up {
+        return;
+    }
+    let shim = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("npm").join("omniroute.cmd"));
+    let Some(shim) = shim.filter(|p| p.exists()) else {
+        tracing::warn!("omniroute down and shim not found; local router unavailable");
+        return;
+    };
+    let started = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(shim);
+        cmd.args(["serve", "--daemon", "--no-open", "--port", "20128"])
+            .env("OMNIROUTE_SERVER_HOST", "127.0.0.1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    })
+    .await;
+    match started {
+        Ok(Ok(())) => tracing::info!("omniroute restarted (loopback :20128)"),
+        Ok(Err(e)) => tracing::warn!("omniroute restart failed: {e}"),
+        Err(e) => tracing::warn!("omniroute restart task failed: {e}"),
+    }
+}
+
 static GH_AUTO_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Queue background clone+index for every own, non-fork repo (sequential, one
@@ -455,19 +494,38 @@ async fn github_auto_index_inner(app: &AppHandle, state: &AppState) -> CmdResult
             let state = app2.state::<AppState>();
             let dir = github::clone_dir(&r.full_name);
             let dir_s = dir.to_string_lossy().to_string();
-            // Already a project with indexed chunks → skip the clone entirely.
-            let indexed = {
+            let proj_name = r.full_name.split('/').nth(1).unwrap_or(&r.full_name).to_string();
+            // Instant visibility: create the project row BEFORE cloning so every
+            // account repo shows in Projects immediately (0 chunks, filling in),
+            // then incremental skip: indexed AND upstream not pushed since the
+            // last index → done. New upstream pushes sync + hash-incremental reindex.
+            let chunks = {
                 let d = dir_s.clone();
-                state.db.call(move |c| match repo::find_by_repo(c, &d)? {
-                    Some(pid) => Ok(repo::summary(c, &pid).map(|s| s.chunk_count > 0).unwrap_or(false)),
-                    None => Ok(false),
-                }).await.unwrap_or(false)
+                let nm = proj_name.clone();
+                state
+                    .db
+                    .call(move |c| match repo::find_by_repo(c, &d)? {
+                        Some(pid) => {
+                            let s = repo::summary(c, &pid)?;
+                            Ok((pid, s.chunk_count, s.updated_at))
+                        }
+                        None => {
+                            let pid = repo::create_project(c, &nm, Some(&d))?;
+                            Ok((pid, 0, 0))
+                        }
+                    })
+                    .await
+                    .unwrap_or_default()
             };
-            if indexed {
+            // "projects:listed" (not "changed"): refresh the list WITHOUT
+            // jumping the user's selection to each queued repo.
+            let _ = app2.emit("projects:listed", &chunks.0);
+            let pushed = r.pushed_at.as_deref().map(github::pushed_ms).unwrap_or(0);
+            if chunks.1 > 0 && pushed <= chunks.2 {
                 emit(&r.full_name, "done", "Already indexed");
                 continue;
             }
-            emit(&r.full_name, "cloning", "Cloning latest commit");
+            emit(&r.full_name, "cloning", if chunks.1 > 0 { "Updated upstream — syncing latest commit" } else { "Cloning latest commit" });
             let name = r.full_name.clone();
             let branch = r.default_branch.clone();
             let tok_c = tok_s.clone();
@@ -489,7 +547,6 @@ async fn github_auto_index_inner(app: &AppHandle, state: &AppState) -> CmdResult
                 Err(e) => { emit(&r.full_name, "error", &format!("Clone task failed: {e}")); continue; }
             };
             emit(&r.full_name, "indexing", "Indexing chunks");
-            let proj_name = r.full_name.split('/').nth(1).unwrap_or(&r.full_name).to_string();
             match create_or_reindex(&app2, &state, proj_name, Some(path), vec![]).await {
                 Ok(_) => emit(&r.full_name, "done", "Indexed"),
                 Err(e) => emit(&r.full_name, "error", &format!("Index failed: {e:#}")),
@@ -765,6 +822,17 @@ pub fn run() {
                 let _ = w.set_title(&format!("{} — Workspace", win32::bootstrap::display_name()));
             }
             workspace::engine::kick_backfill(app.handle()); // resume vectors left unfinished by a previous run
+            // First thing on load: make sure the local router head is alive, then
+            // kick GitHub auto-index (own repos appear/update without opening the
+            // workspace — tray-only launches get full multi-project context too).
+            {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    ensure_omniroute().await;
+                    let st = h.state::<AppState>();
+                    let _ = github_auto_index_inner(&h, &st).await;
+                });
+            }
             // Ghost profile: no tray icon at all (session hotkeys / CLI launch still work).
             if crate::config::load().profile != crate::config::Profile::Ghost {
             let open = MenuItem::with_id(app, "open", "Open Workspace", true, None::<&str>)?;

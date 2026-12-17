@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, AlertTriangle, CheckCircle2, ClipboardList, FolderGit2, Github, KeyRound, Loader2, Lock, MessageSquareText, MessagesSquare, Radio, ShieldCheck, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errText, useEvent } from "../shared/ipc";
 import { useWorkspace } from "../shared/stores/workspace";
 import type { GhRepo, GitHubAutoProgress } from "../shared/types";
@@ -51,12 +51,26 @@ export default function WorkspaceApp() {
   useEvent("index:progress", setProgress);
   useEvent("artifacts:changed", (pid) => pid === selectedId && void refreshDetail());
   useEvent("app:error", setError);
+  // Auto-index queueing/completing repos must not yank the user's selection:
+  // refresh the list, but only auto-select when the change is NOT part of the
+  // background github:auto flow (manual create/reindex still select).
+  const ghPhasesRef = useRef(ghPhases);
+  ghPhasesRef.current = ghPhases;
+  useEvent("projects:listed", () => {
+    void loadProjects();
+  });
   useEvent("projects:changed", (pid) => {
-    void loadProjects().then(() => select(pid));
+    void loadProjects().then(() => {
+      const proj = useWorkspace.getState().projects.find((p) => p.id === pid);
+      const repo = proj ? cachedRepo(proj.repo_path) : null;
+      const phase = repo ? ghPhasesRef.current[repo] : undefined;
+      if (phase === "queued" || phase === "cloning" || phase === "indexing") return;
+      void select(pid);
+    });
   });
   useEvent("github:auto", (p) => {
     setGhPhases((m) => ({ ...m, [p.repo]: p.phase }));
-    if (p.phase === "done") void loadProjects();
+    if (p.phase === "done" || p.phase === "queued") void loadProjects();
   });
 
   const launch = async (projectId: string | null, standalone = false) => {

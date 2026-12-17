@@ -174,6 +174,9 @@ pub fn publish_overlay_geometry(app: &AppHandle) {
 }
 
 pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPreference, standalone: bool) -> anyhow::Result<LiveSession> {
+    // Router watchdog: if the loopback OmniRoute died since startup, restart it
+    // non-blocking so the first answer doesn't cascade through dead providers.
+    tauri::async_runtime::spawn(async { crate::ensure_omniroute().await });
     let state = app.state::<AppState>();
     if let Some(rt) = state.live.lock().await.as_ref() {
         return Ok(rt.session.clone());
@@ -653,10 +656,11 @@ async fn transcript_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<Tra
                 if let Ok(mut p) = rt.partial.lock() {
                     *p = d.text.clone();
                 }
-                // Speculative pre-retrieval on a stable partial, at most every 1.2 s.
+                // Speculative pre-retrieval on a stable partial, at most every 700 ms
+                // (fresher partials → speculative cache hit rate up, answer latency down).
                 if (rt.session.project_id.is_some() || rt.session.mode == "bound")
                     && d.text.split_whitespace().count() >= 5
-                    && last_spec.elapsed() >= Duration::from_millis(1200)
+                    && last_spec.elapsed() >= Duration::from_millis(700)
                 {
                     last_spec = Instant::now();
                     let (spec, text, app2) = (rt.spec.clone(), d.text.clone(), app.clone());
@@ -768,11 +772,63 @@ direct answer, then 2-4 bullets with concrete specifics (design decision, trade-
 libraries, system design, current versions or news), answer from live web search and your own knowledge and name the source site. \
 Keep it under 140 words. Markdown.";
 
+const SOLVE_VISION_USER: &str = "Solve the coding problem shown in the screenshot. Read the full statement, constraints, examples and stub signature in the image; use the OCR text only as a supplement. Output only the complete runnable solution in the stub's language.";
+
 const SOLVE_PROMPT: &str = "You are solving the coding problem shown in the screenshot (supplemented by OCR text). \
 Read the FULL problem statement, every constraint, all examples (input/output/explanation) and the stub signature/language before answering. \
+Before writing the code, silently re-read the image and verify your planned solution against EVERY example shown; if it fails one, fix the approach first. \
+Respect the constraints (large N means O(n log n) or better), edge cases (empty input, duplicates, negatives, overflow) and index bases. \
 Output ONLY the complete runnable solution in a single fenced code block in the stub's language, exactly matching the required function/class signature. \
 No prose before or after the code, no placeholder stubs, no truncated logic. If it is multiple choice, give the letter first, then one line why. \
 If part of the problem is cut off or unreadable, solve from what is visible and keep the solution signature-compatible.";
+
+/// Strip browser-chrome/noise lines from OCR before it supplements a solve:
+/// raw OCR mixes the problem with tabs, address bars and page furniture, and
+/// the noise measurably degrades solve accuracy. Pure + unit-tested.
+fn clean_ocr_for_solve(text: &str) -> String {
+    text.lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let low = t.to_lowercase();
+            // URL/address-bar lines and known chrome furniture.
+            if low.starts_with("http://") || low.starts_with("https://") || low.contains("://") {
+                return None;
+            }
+            if matches!(low.as_str(), "new tab" | "search or type a url" | "search or enter address") {
+                return None;
+            }
+            // Pure page-number / separator noise (no letters at all).
+            if !t.chars().any(|c| c.is_alphabetic()) {
+                return None;
+            }
+            Some(t)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Heuristic for the manual vision hotkey: is the current screen a coding
+/// problem (route to the precise solve path) or a general screen (spoken
+/// vision answer)? Mirrors the frontend questionScore idea, server-side.
+fn looks_like_coding_problem(screen_text: &str, title: &str) -> bool {
+    let t = format!("{title}\n{screen_text}").to_lowercase();
+    if screen_text.chars().count() < 200 {
+        return false;
+    }
+    const PLATFORM: &[&str] = &["hackerrank", "codility", "codesignal", "coderpad", "leetcode", "hackerearth", "testdome", "devskiller", "qualified.io", "karat"];
+    if PLATFORM.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    let code_hits = ["function", "return", "class ", "def ", "const ", "int main", "public static", "examples", "constraints", "example 1", "input format", "output format", "solve(", "solution("]
+        .iter()
+        .filter(|k| t.contains(**k))
+        .count();
+    let cue_hits = ["given", "implement", "write a", "complete the", "return the", "find the", "calculate"].iter().filter(|k| t.contains(**k)).count();
+    code_hits >= 2 && cue_hits >= 1
+}
 
 /// Build the prompt from transcript, screen OCR, (optional) vision snapshot and RAG, then stream it to the HUD.
 pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<String>, question: Option<String>, speech_end: Option<Instant>, stt_ms: Option<f64>) -> anyhow::Result<String> {
@@ -854,36 +910,55 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     let is_solve_vision = trigger == "solve_vision";
     let is_vision = is_solve_vision || trigger == "vision_shot";
 
-    // RAG (bound mode only): speculative L1 cache hit or fresh hybrid search.
-    let (mut hits, mut embed_ms, mut search_ms): (Vec<SearchHit>, Option<f64>, Option<f64>) = (vec![], None, None);
-    if !is_solve_vision && (rt.session.project_id.is_some() || rt.session.mode == "bound") {
-        if let Some(cached) = rt.spec.get(&q) {
-            hits = cached;
-            embed_ms = Some(0.0);
-            search_ms = Some(0.0);
-        } else {
-            let probe = format!("{q}\n{}", crate::workspace::engine::truncate(&screen.text, 400));
-            let res = match &rt.session.project_id {
-                Some(pid) => crate::workspace::engine::retrieve(&state, pid, &probe, 6).await,
-                None => crate::workspace::engine::retrieve_all(&state, &probe, 6).await,
-            };
-            if let Ok((h, e, s)) = res {
-                hits = h;
-                embed_ms = Some(e);
-                search_ms = Some(s);
+    // RAG + web search concurrently: web results were previously fetched
+    // serially inside route_stream (up to +3s TTFT on every live answer).
+    // Fresh web context is injected into the user message here instead, and
+    // route_stream skips its own gather (req.web_query = None below).
+    let web_on = !is_solve_vision && state.settings().await.web_search && q.chars().count() > 12;
+    let rag_fut = async {
+        // RAG (bound mode only): speculative L1 cache hit or fresh hybrid search.
+        let (mut hits, mut embed_ms, mut search_ms): (Vec<SearchHit>, Option<f64>, Option<f64>) = (vec![], None, None);
+        if !is_solve_vision && (rt.session.project_id.is_some() || rt.session.mode == "bound") {
+            if let Some(cached) = rt.spec.get(&q) {
+                hits = cached;
+                embed_ms = Some(0.0);
+                search_ms = Some(0.0);
+            } else {
+                let probe = format!("{q}\n{}", crate::workspace::engine::truncate(&screen.text, 400));
+                let res = match &rt.session.project_id {
+                    Some(pid) => crate::workspace::engine::retrieve(&state, pid, &probe, 6).await,
+                    None => crate::workspace::engine::retrieve_all(&state, &probe, 6).await,
+                };
+                if let Ok((h, e, s)) = res {
+                    hits = h;
+                    embed_ms = Some(e);
+                    search_ms = Some(s);
+                }
             }
         }
-    }
+        (hits, embed_ms, search_ms)
+    };
+    let web_fut = async {
+        if web_on {
+            let wq = crate::llm::web::WebQuery::from_question(&q, false);
+            let rs = crate::llm::web::gather(state.auth.as_ref(), &wq, 5).await;
+            if rs.is_empty() { String::new() } else { crate::llm::web::format_results(&rs) }
+        } else {
+            String::new()
+        }
+    };
+    let ((hits, embed_ms, search_ms), web_text) = tokio::join!(rag_fut, web_fut);
 
     let mut attachments = vec![];
     if is_vision {
         let overlay = state.overlay_hwnd.load(Ordering::Relaxed);
+        // Solves get 1920px (dense constraint/example text); manual shots 1600px.
+        // At 1280 the small text is illegible to the vision model (wrong-answer root cause).
+        let cap_w = if is_solve_vision { 1920 } else { 1600 };
         let shot = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
             let (hwnd, title) = screen_ocr::foreground().filter(|f| f.0 != overlay).unwrap_or((0, "Screen".into()));
             let frame = screen_ocr::capture(hwnd)?;
-            // 1600px wide: at 1280 the constraints/examples text is too small
-            // for the vision model to read reliably (wrong-answer root cause).
-            Ok((title, screen_ocr::webp_base64(&frame, 1600)?))
+            Ok((title, screen_ocr::webp_base64(&frame, cap_w)?))
         })
         .await??;
         let (sid, title) = (rt.session.id.clone(), shot.0.clone());
@@ -913,27 +988,32 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
         .qa
         .lock()
         .map(|qa| {
-            let n = qa.len().saturating_sub(3);
+            // Last 2 exchanges only: with the brief + RAG + screen this keeps
+            // total input ~3-4k tokens (was 5-8.7k, several seconds of TTFT).
+            let n = qa.len().saturating_sub(2);
             qa.iter()
                 .skip(n)
-                .map(|(q, a)| format!("Q: {}\nA: {}", crate::workspace::engine::truncate(q, 300), crate::workspace::engine::truncate(a, 700)))
+                .map(|(q, a)| format!("Q: {}\nA: {}", crate::workspace::engine::truncate(q, 200), crate::workspace::engine::truncate(a, 500)))
                 .collect::<Vec<_>>()
                 .join("\n\n")
         })
         .unwrap_or_default();
+    let screen_for_prompt = if is_solve_vision { clean_ocr_for_solve(&screen.text) } else { screen.text.clone() };
+    let web_section = if web_text.is_empty() { String::new() } else { format!("\n\n## Web search (fresh)\n{web_text}") };
     let user = format!(
-        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}\n\n## Retrieved project context\n{}\n\n## Question\n{}",
+        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}\n\n## Retrieved project context\n{}{}\n\n## Question\n{}",
         if earlier.is_empty() { "(none)" } else { &earlier },
         recent(30),
         screen.window_title,
-        crate::workspace::engine::truncate(&screen.text, if is_solve_vision { 8000 } else { 3000 }),
-        if hits.is_empty() { "(none)".to_string() } else { crate::workspace::engine::format_hits(&hits, 12_000) },
+        crate::workspace::engine::truncate(&screen_for_prompt, if is_solve_vision { 8000 } else { 2000 }),
+        if hits.is_empty() { "(none)".to_string() } else { crate::workspace::engine::format_hits(&hits, 7000) },
+        web_section,
         q
     );
     messages.push(ChatMessage { role: "user".into(), content: user, cache_control: false, attachments: attachments.clone() });
-    // Web search on a solve instruction ("solve the problem in the screenshot") finds nothing useful and costs TTFT.
-    let web_query = if is_solve_vision { None } else { state.settings().await.web_search.then(|| crate::llm::web::WebQuery::from_question(&q, false)) };
-    let req = CompletionRequest { model: String::new(), messages, temperature: if is_solve_vision { 0.2 } else { 0.3 }, max_tokens: if is_solve_vision { 1200 } else { 600 }, json_schema: None, web_query };
+    // Web already gathered above (concurrent with RAG); solves never web-search.
+    // "__solve__" sentinel: route_stream reorders vision providers strongest-first.
+    let req = CompletionRequest { model: if is_solve_vision { "__solve__".into() } else { String::new() }, messages, temperature: if is_solve_vision { 0.2 } else { 0.3 }, max_tokens: if is_solve_vision { 1200 } else { 600 }, json_schema: None, web_query: None };
 
     let session_id = rt.session.id.clone();
     let project_id = rt.session.project_id.clone();
@@ -1249,7 +1329,22 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
                     answer(&app, "manual_hotkey", None, None, None, None).await?;
                 }
                 VisionShot => {
-                    answer(&app, "vision_shot", None, None, None, None).await?;
+                    // Manual refire: on a coding-problem screen this routes to the
+                    // precise solve path (also the escape hatch when an auto-solve
+                    // was wrong — no dedupe window applies to the hotkey).
+                    let coding = {
+                        let st = app.state::<AppState>();
+                        let guard = st.live.lock().await;
+                        guard
+                            .as_ref()
+                            .and_then(|rt| rt.screen.read().ok().map(|s| looks_like_coding_problem(&s.text, &s.window_title)))
+                            .unwrap_or(false)
+                    };
+                    if coding {
+                        answer(&app, "solve_vision", Some(SOLVE_VISION_USER.into()), None, None, None).await?;
+                    } else {
+                        answer(&app, "vision_shot", None, None, None, None).await?;
+                    }
                 }
                 OcrNow => force_ocr(&app).await,
                 Nudge(dx, dy) => {
@@ -1324,4 +1419,27 @@ pub fn on_hotkey(app: AppHandle, action: hotkeys::Action) {
             let _ = app.emit("app:error", e.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_ocr_drops_chrome_keeps_problem() {
+        let raw = "https://www.hackerrank.com/challenges/x\nNew Tab\n\nGiven an array of integers, find the maximum subarray sum.\nExamples\nInput: [1, -2, 3]\n42";
+        let out = clean_ocr_for_solve(raw);
+        assert!(!out.contains("hackerrank.com"));
+        assert!(!out.contains("New Tab"));
+        assert!(out.contains("maximum subarray"));
+        assert!(out.contains("Input:"));
+    }
+
+    #[test]
+    fn coding_problem_detection() {
+        let problem = "Write a function that returns the sum. Given the examples and constraints below, implement solve(a, b) to return the result. ".repeat(3);
+        assert!(looks_like_coding_problem(&problem, "Editor"));
+        assert!(looks_like_coding_problem(&"some problem statement text here. ".repeat(8), "HackerRank | Problem"));
+        assert!(!looks_like_coding_problem("A pleasant chat about the weather and weekend plans with the team over coffee.", "Notes"));
+    }
 }

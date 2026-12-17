@@ -132,6 +132,29 @@ pub async fn repos(tok: &str) -> anyhow::Result<Vec<GhRepo>> {
     Ok(out)
 }
 
+/// Parse a GitHub RFC3339 timestamp ("2026-12-14T22:31:26Z") to unix ms.
+/// Returns 0 on anything unparseable (treated as "not newer" by callers only
+/// when 0 < updated_at; a never-indexed repo still indexes via chunks==0).
+pub fn pushed_ms(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let num = |a: usize, n: usize| -> Option<i64> { s.get(a..a + n)?.parse().ok() };
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return 0;
+    }
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (num(0, 4), num(5, 2), num(8, 2), num(11, 2), num(14, 2), num(17, 2)) else {
+        return 0;
+    };
+    // days_from_civil (Howard Hinnant): days since 1970-01-01.
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (((days * 24 + h) * 60 + mi) * 60 + se) * 1000
+}
+
 /// Background auto-index scope: the user's own, non-fork repos only.
 /// Collaborator/org/fork repos stay manual-only (picker) so a large account
 /// cannot silently queue hundreds of clones on connect.
@@ -206,6 +229,15 @@ mod tests {
         let scoped = auto_index_scope(&repos);
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].full_name, "me/alpha");
+    }
+
+    #[test]
+    fn pushed_ms_parses_rfc3339() {
+        // 2026-12-14T22:31:26Z == 1797287486000 (verified against datetime)
+        assert_eq!(pushed_ms("2026-12-14T22:31:26Z"), 1_797_287_486_000);
+        assert_eq!(pushed_ms("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(pushed_ms("garbage"), 0);
+        assert!(pushed_ms("2026-12-15T00:00:00Z") > pushed_ms("2026-12-14T22:31:26Z"));
     }
 
     #[test]

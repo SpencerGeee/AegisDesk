@@ -346,7 +346,37 @@ pub struct RoutedStream {
 
 /// Cascade through the fallback chain: per provider, retry 429/5xx/network with 200ms → 600ms backoff (or Retry-After),
 /// then move to the next enabled provider. Failover happens before the first token only.
+/// Ranking for precise (solve) vision runs: stronger reasoners first.
+/// Spoken answers keep chain order (fastest first); coding solves trade a
+/// little latency for correctness (Smog's Fast/Precise listen-mode split).
+fn solve_rank(model: &str) -> u8 {
+    let m = model.to_lowercase();
+    if m.contains("sonnet") {
+        0
+    } else if m.contains("opus") {
+        1
+    } else if m.contains("gpt-5") {
+        2
+    } else if m.contains("o3") || m.contains("o4-") {
+        3
+    } else if m.contains("-pro") || m.contains(" pro") {
+        4
+    } else if m.contains("haiku") {
+        5
+    } else if m.contains("gemini") {
+        6
+    } else {
+        7
+    }
+}
+
 pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialProvider, mut req: CompletionRequest, need_vision: bool) -> anyhow::Result<RoutedStream> {
+    // Sentinel from the live solve path: reorder vision-capable providers
+    // strongest-first instead of chain order (see solve_rank).
+    let precise = req.model == "__solve__";
+    if precise {
+        req.model.clear();
+    }
     let mut errors = vec![];
     // Global failover budget: without it, a long chain of hanging providers stacks
     // per-provider first-byte timeouts into minutes of TTFT (observed 221s).
@@ -363,8 +393,11 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
     };
     // Cooling providers go last instead of first: still a chance if everything else is down.
     let enabled: Vec<&ProviderConfig> = chain.iter().filter(|c| c.enabled).collect();
-    let ordered = enabled.iter().filter(|c| !cooling(&c.label)).chain(enabled.iter().filter(|c| cooling(&c.label)));
-    for cfg in ordered.copied() {
+    let mut ordered: Vec<&ProviderConfig> = enabled.iter().filter(|c| !cooling(&c.label)).chain(enabled.iter().filter(|c| cooling(&c.label))).copied().collect();
+    if precise && need_vision {
+        ordered.sort_by_key(|c| solve_rank(&c.model)); // stable: chain order breaks ties
+    }
+    for cfg in ordered {
         if started.elapsed() > FAILOVER_BUDGET {
             errors.push(format!("failover budget exhausted after {}s", started.elapsed().as_secs()));
             break;
@@ -409,6 +442,14 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
                     return Ok(RoutedStream { provider_label: cfg.label.clone(), model: cfg.model.clone(), stream });
                 }
                 Err(e) => {
+                    // 401/403 = dead/banned upstream credential (e.g. OmniRoute Kiro
+                    // connection banned): bench it hard and move on NOW — retrying
+                    // just re-hammers the ban and stacks seconds onto TTFT.
+                    if let Some(h) = e.downcast_ref::<HttpError>().filter(|h| h.status == 401 || h.status == 403) {
+                        cool(&cfg.label, 300);
+                        errors.push(format!("{}: auth rejected (HTTP {})", cfg.label, h.status));
+                        break;
+                    }
                     // 429 = quota/rate limit: retrying the same provider just adds seconds. Bench it, move on now.
                     if let Some(h) = e.downcast_ref::<HttpError>().filter(|h| h.status == 429) {
                         let quota = ["quota", "exhaust", "limit reached", "freeusagelimit", "insufficient", "paused", "rate_limit"].iter().any(|k| h.body.to_lowercase().contains(k));
@@ -477,6 +518,13 @@ mod tests {
     fn extracts_fenced_json() {
         let v = extract_json("Here:\n```json\n{\"a\": [1,2]}\n```").unwrap();
         assert_eq!(v["a"][1], 2);
+    }
+
+    #[test]
+    fn solve_rank_orders_stronger_reasoners_first() {
+        let mut ms = vec!["kr/claude-haiku-4.5", "agy/gemini-3-flash", "kr/claude-sonnet-4.5", "kr/claude-opus-4.5"];
+        ms.sort_by_key(|m| solve_rank(m));
+        assert_eq!(ms, vec!["kr/claude-sonnet-4.5", "kr/claude-opus-4.5", "kr/claude-haiku-4.5", "agy/gemini-3-flash"]);
     }
 
     #[test]

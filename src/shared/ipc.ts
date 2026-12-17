@@ -80,6 +80,7 @@ export interface EventMap {
   "embed:progress": T.EmbedProgress;
   "artifacts:changed": string;
   "projects:changed": string;
+  "projects:listed": string;
   "git:progress": T.GitProgress;
   "github:auto": T.GitHubAutoProgress;
   "hud:command": "focus_ask" | "scroll_up" | "scroll_down" | "prev" | "next" | "reset" | "copy_answer" | "type_answer" | "toggle_solve" | "toggle_notices";
