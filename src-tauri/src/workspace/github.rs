@@ -185,8 +185,27 @@ pub fn clone_or_sync(full_name: &str, branch: &str, tok: &str, progress: impl Fn
     let dir = clone_dir(full_name);
     let tok = Zeroizing::new(tok.to_string());
     let mut cb = git2::RemoteCallbacks::new();
-    cb.credentials(move |_, _, _| git2::Cred::userpass_plaintext("x-access-token", &tok));
+    // Auth-retry guard: a token without access to this repo fails every
+    // credential attempt; abort fast instead of looping forever.
+    let cred_attempts = std::sync::atomic::AtomicU32::new(0);
+    cb.credentials(move |_, _, _| {
+        if cred_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 8 {
+            return Err(git2::Error::from_str("too many credential attempts (token may lack access to this repository)"));
+        }
+        git2::Cred::userpass_plaintext("x-access-token", &tok)
+    });
+    // Stall abort: a transfer that makes no progress for 45s (auth-retry loop,
+    // dead connection, throttled pack) aborts instead of wedging the whole
+    // auto-index queue forever (observed live: 0-byte pack, queue frozen).
+    let last_progress = std::sync::Mutex::new(std::time::Instant::now());
     cb.transfer_progress(move |p| {
+        let now = std::time::Instant::now();
+        if let Ok(mut l) = last_progress.lock() {
+            if now.duration_since(*l) > Duration::from_secs(45) {
+                return false; // abort transfer -> clone/sync error -> next repo
+            }
+            *l = now;
+        }
         progress(p.received_objects(), p.total_objects());
         true
     });
