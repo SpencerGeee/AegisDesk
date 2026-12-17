@@ -1,6 +1,6 @@
 # HANDOFF — AegisDesk continuation prompt (updated 2026-12-17 late)
 
-Paste the block below into a new chat. `state.md` is the durable record; this is the instant-context snapshot. **Tree state at write time: commits `622bf10` (persisted cooling + stub pin) made locally, push pending together with this file. Full `cargo test` + clippy was running in background when this was written — re-run to confirm (targeted llm/session tests 12/12 pass, incl. new `stub_hint_reads_editor_comment_and_signature` + `parse_cooldowns_drops_expired_and_garbage`).**
+Paste the block below into a new chat. `state.md` is the durable record; this is the instant-context snapshot. **Tree state at write time: everything committed AND pushed through `622bf10` + this file. Full verification DONE after the fixes: `cargo test` 94/94 ✓, `cargo clippy --tests -- -D warnings` ✓ clean, targeted llm/session 12/12 ✓ incl. new tests. Remaining is live retest only (step 3+ below).**
 
 ---
 
@@ -33,8 +33,8 @@ Fast, accurate, reliable interview copilot: Smog/Cluely-style turn-based answers
 - **DB**: `%APPDATA%\AegisDesk\aegisdesk.db`. Scripts in `%LOCALAPPDATA%\Temp\opencode\`: proj_check.py, session_check.py, hr_evidence2.py, watch_solve2.py (baseline last id), vision_probe.py, ttft_probe.py, probe_now.py, probe_app_shape.py, fail_check.py, stub_check.py.
 
 ## Remaining work (in order)
-1. Confirm full `cargo test` + clippy green (was in-flight at handoff write; targeted 12/12 + frontend 17/17 already pass). `pnpm build`.
-2. Push `622bf10` + this HANDOFF update.
+1. ~~Confirm full `cargo test` + clippy green~~ DONE (94/94 ✓, clippy ✓). `pnpm build` still worth a quick run.
+2. ~~Push `622bf10` + HANDOFF~~ DONE (through `7975706` + this correction).
 3. Live retest (user present): helper up → rebuild done → relaunch app `--mode overlay` elevated + Vite + Chrome → user foregrounds problem → verify: (a) exactly ONE solve_vision fire, (b) first-solve TTFT (record; pays Kiro tax once), (c) `provider_cooldowns.json` written, (d) restart app → second solve TTFT fast (persisted cooling proof, expect ≤10s), (e) answer name == `countResponseTimeRegressions` exact (stub pin proof), **logic verified against examples**.
 4. Typing test: editor focused → Ctrl+Shift+V (helper SendKeys `^+v`) → mash random keys mid-run → verify via screen_snapshots OCR nothing extra landed → Esc abort → resume.
 5. Exit test: Ctrl+Shift+W → UIA-verify overlay window hidden immediately (no stuck pill).
