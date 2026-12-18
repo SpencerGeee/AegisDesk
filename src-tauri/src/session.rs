@@ -34,6 +34,17 @@ pub struct ScreenContext {
     pub captured_at: i64,
     pub phash: u64,
     pub ocr_ms: f64,
+    /// Page URL when the context came from browser DOM extraction (CDP).
+    #[serde(default)]
+    pub url: String,
+    /// "dom" | "ocr" — which channel produced this context.
+    #[serde(default)]
+    pub source: String,
+    /// Exact editor contents (Monaco model / Ace / CodeMirror / ...) for DOM contexts.
+    #[serde(default)]
+    pub editor: String,
+    #[serde(default)]
+    pub editor_kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -529,6 +540,14 @@ pub async fn launch(app: &AppHandle, project_id: Option<String>, pref: SttPrefer
     } else if let Ok(mut s) = status.lock() {
         s.ocr = "disabled".into();
     }
+    // Browser DOM context (CDP): exact page/editor text when a debugging-port
+    // browser is present; silent no-op otherwise (OCR/vision remain fallback).
+    if settings.ocr_enabled {
+        let (stop_d, screen_d, app_d, sid_d) = (stop.clone(), rt.screen.clone(), app.clone(), session.id.clone());
+        rt.tasks.push(tauri::async_runtime::spawn(async move {
+            dom_loop(app_d, sid_d, stop_d, screen_d).await;
+        }));
+    }
     // Latency (Cluely-style persistent link): keep provider connections hot, preload the query embedder, and raise
     // process priority so a slow or loaded PC can't starve capture, STT or the answer stream.
     crate::win32::set_live_priority(true);
@@ -557,6 +576,14 @@ fn ocr_pass(app: &AppHandle, session_id: &str, screen: &RwLock<ScreenContext>, f
     if hwnd == overlay {
         return Ok(false);
     }
+    // Exact DOM context (when a CDP browser is present) supersedes OCR: skip
+    // the capture instead of overwriting precise text with a noisy read. The
+    // DOM context goes stale 8s after the browser/port disappears and OCR resumes.
+    if let Ok(s) = screen.read() {
+        if s.source == "dom" && now_ms() - s.captured_at < 8000 {
+            return Ok(false);
+        }
+    }
     let frame = screen_ocr::capture(hwnd)?;
     let hash = screen_ocr::dhash(&screen_ocr::to_rgba(&frame));
     let prev = screen.read().map(|s| (s.phash, s.window_title.clone())).unwrap_or_default();
@@ -565,7 +592,7 @@ fn ocr_pass(app: &AppHandle, session_id: &str, screen: &RwLock<ScreenContext>, f
     }
     let t = Instant::now();
     let text = screen_ocr::ocr(&frame)?;
-    let ctx = ScreenContext { window_title: title.clone(), text: text.clone(), captured_at: now_ms(), phash: hash, ocr_ms: t.elapsed().as_secs_f64() * 1000.0 };
+    let ctx = ScreenContext { window_title: title.clone(), text: text.clone(), captured_at: now_ms(), phash: hash, ocr_ms: t.elapsed().as_secs_f64() * 1000.0, url: String::new(), source: "ocr".into(), editor: String::new(), editor_kind: String::new() };
     if let Ok(mut s) = screen.write() {
         *s = ctx.clone();
     }
@@ -599,6 +626,92 @@ fn ocr_loop(app: AppHandle, session_id: String, stop: Arc<AtomicBool>, screen: A
             last_pass = Instant::now();
             if let Err(e) = ocr_pass(&app, &session_id, &screen, false) {
                 tracing::debug!("ocr pass: {e}");
+            }
+        }
+    }
+}
+
+fn dom_hash(url: &str, editor: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    editor.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Browser DOM context loop: polls the local Chrome DevTools endpoint and
+/// publishes exact page text + editor contents as the screen context whenever
+/// they change. No-op (2s backoff) when no debugging-port browser exists.
+async fn dom_loop(app: AppHandle, session_id: String, stop: Arc<AtomicBool>, screen: Arc<RwLock<ScreenContext>>) {
+    let client = reqwest::Client::builder().timeout(Duration::from_millis(900)).build().unwrap_or_default();
+    let mut last_hash: u64 = 0;
+    let mut last_url = String::new();
+    let mut since_emit = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let (fg_hwnd, fg_title) = screen_ocr::foreground().unwrap_or((0, String::new()));
+        let overlay = app.state::<AppState>().overlay_hwnd.load(Ordering::Relaxed);
+        match crate::win32::page_dom::poll_once(&client, &fg_title).await {
+            // Only the foreground page publishes: a background tab must never
+            // hijack screen context from the app actually in front.
+            Some(dom) if fg_hwnd != overlay && crate::win32::page_dom::foreground_match(&dom.title, &fg_title) => {
+                let hash = dom_hash(&dom.url, &dom.editor, &dom.text);
+                let now = now_ms();
+                if hash == last_hash && dom.url == last_url {
+                    // Unchanged: bump freshness only (keeps OCR suppressed). Every
+                    // ~3.2s re-emit the same context: the frontend preset flip and
+                    // its solve gate observe awareness on emits, and a preset that
+                    // flips coding on this emit is still solve-disabled for it.
+                    if let Ok(mut s) = screen.write() {
+                        if s.source == "dom" {
+                            s.captured_at = now;
+                        }
+                    }
+                    since_emit += 1;
+                    if since_emit >= 4 {
+                        since_emit = 0;
+                        if let Ok(s) = screen.read() {
+                            if s.source == "dom" {
+                                let _ = app.emit("screen:context", &s.clone());
+                            }
+                        }
+                    }
+                } else {
+                    since_emit = 0;
+                    last_hash = hash;
+                    last_url = dom.url.clone();
+                    let title = if dom.title.is_empty() { fg_title.clone() } else { dom.title.clone() };
+                    let ctx = ScreenContext {
+                        window_title: title.clone(),
+                        text: crate::win32::page_dom::page_text(&dom),
+                        captured_at: now,
+                        phash: hash,
+                        ocr_ms: 0.0,
+                        url: dom.url.clone(),
+                        source: "dom".into(),
+                        editor: dom.editor.clone(),
+                        editor_kind: dom.editor_kind.clone(),
+                    };
+                    if let Ok(mut s) = screen.write() {
+                        *s = ctx.clone();
+                    }
+                    let audit = format!("{}\n\n## Editor (exact contents, {})\n{}", ctx.text, dom.editor_kind, dom.editor);
+                    let (sid, db) = (session_id.clone(), app.state::<AppState>().db.clone());
+                    let _ = db
+                        .call(move |c| {
+                            c.execute(
+                                "INSERT INTO screen_snapshots(session_id,capture_type,window_title,ocr_text,image_phash,captured_at) VALUES (?1,'dom_context',?2,?3,?4,?5)",
+                                rusqlite::params![sid, title, audit, format!("{hash:016x}"), now],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    let _ = app.emit("screen:context", &ctx);
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            _ => {
+                tokio::time::sleep(Duration::from_millis(2000)).await;
             }
         }
     }
@@ -784,6 +897,21 @@ Output ONLY the complete runnable solution in a single fenced code block in the 
 No prose before or after the code, no placeholder stubs, no truncated logic. If it is multiple choice, give the letter first, then one line why. \
 If part of the problem is cut off or unreadable, solve from what is visible and keep the solution signature-compatible.";
 
+/// DOM solve: the prompt carries the EXACT page text and the EXACT editor
+/// contents (no screenshot, no OCR). Fix-aware: when the editor already holds
+/// an attempt (possibly buggy, possibly with failing test output visible in
+/// the page text), answer with only the corrected function so the operator
+/// replaces just that region — never dump the whole file back.
+const SOLVE_DOM_PROMPT: &str = "You are solving or fixing the coding problem on this page. You are given the exact page text (statement, constraints, examples, any visible test/run output) and the exact current editor contents. \
+Read everything before answering and verify your solution silently against EVERY example shown. \
+Copy the function/class NAME and signature character-for-character from the editor/stub — never rename, respell, or change parameter names. \
+Decide the output shape from the editor state: \
+(1) If the editor holds only a pristine stub (empty/to-do function body): output ONLY the complete function (exact signature) in one fenced code block. \
+(2) If the editor already holds an attempted solution and the page shows failing tests, errors, or wrong output: output ONLY the corrected function (exact signature, complete) in one fenced code block, fixing the logic — do not repeat surrounding file code (includes, main, helpers) that is already correct in the editor. \
+(3) If the editor holds an attempt with no visible failure info: output ONLY the complete function if your logic differs from the editor's; if the editor's logic is already correct, output it unchanged. \
+No prose before or after the code, no placeholder stubs, no truncated logic. Respect constraints (large N means O(n log n) or better), empty/duplicate/negative/overflow edges and index bases. \
+If the page is not a coding problem (multiple choice, form, short answer): give the precise answer from the page text — letter first for multiple choice, then one line why.";
+
 /// Strip browser-chrome/noise lines from OCR before it supplements a solve:
 /// raw OCR mixes the problem with tabs, address bars and page furniture, and
 /// the noise measurably degrades solve accuracy. Pure + unit-tested.
@@ -950,6 +1078,14 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     // poisons the answer, so `solve_vision` skips RAG (and the frozen brief).
     let is_solve_vision = trigger == "solve_vision";
     let is_vision = is_solve_vision || trigger == "vision_shot";
+    // DOM solve: fresh exact page/editor text replaces the screenshot entirely
+    // (no image ingest, no OCR identifier guessing). Vision remains the
+    // fallback whenever the DOM context is absent or stale.
+    let dom_fresh = screen.source == "dom" && now_ms() - screen.captured_at < 15_000;
+    let dom_solve = is_solve_vision && dom_fresh && (!screen.editor.trim().is_empty() || screen.text.chars().count() > 300);
+    if dom_solve {
+        q = "Solve or fix the coding problem using the exact page text and exact editor contents provided. Follow the output-shape rules: corrected function only when the editor already holds an attempt; complete function only when the stub is pristine.".into();
+    }
 
     // RAG + web search concurrently: web results were previously fetched
     // serially inside route_stream (up to +3s TTFT on every live answer).
@@ -991,7 +1127,7 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     let ((hits, embed_ms, search_ms), web_text) = tokio::join!(rag_fut, web_fut);
 
     let mut attachments = vec![];
-    if is_vision {
+    if is_vision && !dom_solve {
         let overlay = state.overlay_hwnd.load(Ordering::Relaxed);
         // Solves get 1920px (dense constraint/example text); manual shots 1600px.
         // At 1280 the small text is illegible to the vision model (wrong-answer root cause).
@@ -1028,7 +1164,7 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
     // Solve runs get a coding-solve system prompt and NO project brief: the
     // brief (own-repo walkthrough posture, <140 words) actively fights a
     // complete-code answer for an external problem page.
-    let mut messages = vec![ChatMessage::system(if is_solve_vision { SOLVE_PROMPT } else { LIVE_PROMPT }, true)];
+    let mut messages = vec![ChatMessage::system(if dom_solve { SOLVE_DOM_PROMPT } else if is_solve_vision { SOLVE_PROMPT } else { LIVE_PROMPT }, true)];
     if !is_solve_vision {
         if let Some(b) = &rt.brief {
             messages.push(ChatMessage::system(b.clone(), true)); // frozen, prompt-cached prefix
@@ -1048,24 +1184,42 @@ pub async fn answer(app: &AppHandle, trigger: &str, prompt_override: Option<Stri
                 .join("\n\n")
         })
         .unwrap_or_default();
-    let screen_for_prompt = if is_solve_vision { clean_ocr_for_solve(&screen.text) } else { screen.text.clone() };
+    let tr = crate::workspace::engine::truncate;
+    let screen_for_prompt = if dom_solve {
+        // Exact editor first (authoritative), then page text (statement/tests).
+        format!(
+            "{}\n\n## Editor (exact contents{})\n{}",
+            tr(&screen.text, 8000),
+            if screen.editor_kind.is_empty() { String::new() } else { format!(", via {}", screen.editor_kind) },
+            tr(&screen.editor, 12000),
+        )
+    } else if is_solve_vision {
+        clean_ocr_for_solve(&screen.text)
+    } else if screen.source == "dom" && !screen.editor.trim().is_empty() {
+        format!("{}\n\n## Editor (exact contents, excerpt)\n{}", tr(&screen.text, 1400), tr(&screen.editor, 600))
+    } else {
+        screen.text.clone()
+    };
     let web_section = if web_text.is_empty() { String::new() } else { format!("\n\n## Web search (fresh)\n{web_text}") };
     // Pin the OCR-read stub name: vision misreads long identifiers, OCR of the
     // editor comment does not. The model must copy this name character-exact.
     let stub_section = if is_solve_vision {
-        match stub_signature_hint(&screen.text) {
-            Some(name) => format!("\n\n## Stub signature (authoritative, from OCR)\nThe function to complete is named exactly `{name}`. Use exactly this name — do not rename or respell it."),
+        // DOM editor text is exact — prefer it; OCR text remains the fallback pin.
+        let hint = if dom_solve { stub_signature_hint(&screen.editor).or_else(|| stub_signature_hint(&screen.text)) } else { stub_signature_hint(&screen.text) };
+        match hint {
+            Some(name) => format!("\n\n## Stub signature (authoritative)\nThe function to complete is named exactly `{name}`. Use exactly this name — do not rename or respell it."),
             None => String::new(),
         }
     } else {
         String::new()
     };
     let user = format!(
-        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) OCR\n{}{}\n\n## Retrieved project context\n{}{}\n\n## Question\n{}",
+        "## Earlier in this session\n{}\n\n## Recent transcript (30s)\n{}\n\n## Screen ({}) {}\n{}{}\n\n## Retrieved project context\n{}{}\n\n## Question\n{}",
         if earlier.is_empty() { "(none)" } else { &earlier },
         recent(30),
         screen.window_title,
-        crate::workspace::engine::truncate(&screen_for_prompt, if is_solve_vision { 8000 } else { 2000 }),
+        if screen.source == "dom" { "exact page text" } else { "OCR" },
+        crate::workspace::engine::truncate(&screen_for_prompt, if dom_solve { 16000 } else if is_solve_vision { 8000 } else { 2000 }),
         stub_section,
         if hits.is_empty() { "(none)".to_string() } else { crate::workspace::engine::format_hits(&hits, 7000) },
         web_section,

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Once};
 
 static REGISTER_VEC: Once = Once::new();
 const MIGRATION_001: &str = include_str!("../../migrations/001_init.sql");
+const MIGRATION_002: &str = include_str!("../../migrations/002_dom_context.sql");
 
 pub fn open_database(path: &std::path::Path) -> Result<Connection> {
     REGISTER_VEC.call_once(|| unsafe {
@@ -21,6 +22,14 @@ pub fn open_database(path: &std::path::Path) -> Result<Connection> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(MIGRATION_001)?;
+    // 002 rebuilds screen_snapshots to admit 'dom_context' rows; run it only
+    // when the live CHECK still lacks the value (idempotent across restarts).
+    let has_dom: bool = conn
+        .query_row("SELECT COALESCE(sql, '') LIKE '%dom_context%' FROM sqlite_master WHERE type = 'table' AND name = 'screen_snapshots'", [], |r| r.get(0))
+        .unwrap_or(false);
+    if !has_dom {
+        conn.execute_batch(MIGRATION_002)?;
+    }
     Ok(conn)
 }
 

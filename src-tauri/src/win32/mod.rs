@@ -12,6 +12,7 @@ pub mod inject;
 pub mod job;
 pub mod kernel;
 pub mod manual_map;
+pub mod page_dom;
 pub mod peek;
 pub mod peb_unlink;
 pub mod screen_ocr;

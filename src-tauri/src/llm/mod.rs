@@ -392,6 +392,11 @@ pub async fn send_bounded_timeout(
 }
 
 fn retryable(e: &anyhow::Error) -> bool {
+    // First-byte timeouts happen when a gateway (OmniRoute) is cold: one retry
+    // after warm-up typically succeeds (measured 20s timeout -> 1.3s headers).
+    if e.to_string().contains("timed out waiting for first byte") {
+        return true;
+    }
     match e.downcast_ref::<HttpError>() {
         Some(h) => matches!(h.status, 408 | 429 | 500 | 502 | 503 | 504 | 529),
         None => e.downcast_ref::<reqwest::Error>().is_some(),
@@ -441,7 +446,11 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
     // Global failover budget: without it, a long chain of hanging providers stacks
     // per-provider first-byte timeouts into minutes of TTFT (observed 221s).
     let started = std::time::Instant::now();
-    const FAILOVER_BUDGET: Duration = Duration::from_secs(35);
+    // Precise solves get a wider budget: a banned upstream can burn ~15s per
+    // attempt inside the router before its 401 lands, and aborting at 35s
+    // left the working provider untried (observed: two Kiro 401s, then
+    // budget exhausted, no answer at all).
+    let failover_budget = Duration::from_secs(if precise { 90 } else { 35 });
     if req.json_schema.is_some() {
         req.web_query = None;
     }
@@ -464,8 +473,10 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
     }
     hot.extend(cold);
     let ordered = hot;
+    let mut tried_hot = false;
     for cfg in ordered {
-        if started.elapsed() > FAILOVER_BUDGET {
+        // Never budget-abort before at least one non-cooling provider was tried.
+        if tried_hot && started.elapsed() > failover_budget {
             errors.push(format!("failover budget exhausted after {}s", started.elapsed().as_secs()));
             break;
         }
@@ -479,6 +490,9 @@ pub async fn route_stream(chain: &[ProviderConfig], auth: &dyn AuthCredentialPro
         if need_vision && !provider.supports_vision(&cfg.model) {
             errors.push(format!("{}: model lacks vision", cfg.label));
             continue;
+        }
+        if !cooling(&cfg.label) {
+            tried_hot = true;
         }
         req.model = cfg.model.clone();
         // Otherwise Gemini/Anthropic ground natively (model decides); OpenAI-compatible providers get results injected.
